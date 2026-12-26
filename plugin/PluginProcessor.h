@@ -1,14 +1,16 @@
 #pragma once
 
-#include <endstage/SmoothedGain.h>
+#include <endstage/MasteringChain.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 
 /** Parameter IDs are saved in users' projects: never rename or reuse one. */
 namespace ParamID
 {
-inline constexpr auto input  = "input";
-inline constexpr auto output = "output";
-inline constexpr auto bypass = "bypass";
+inline constexpr auto input    = "input";
+inline constexpr auto softClip = "softClip";
+inline constexpr auto loudness = "loudness";
+inline constexpr auto ceiling  = "ceiling";
+inline constexpr auto bypass   = "bypass";
 }
 
 class EndstageProcessor final : public juce::AudioProcessor
@@ -42,16 +44,36 @@ public:
 
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
+    /** Written by the audio thread, read by the editor. */
+    struct Meters
+    {
+        std::atomic<float> momentary { endstage::LoudnessMeter::silence },
+                           shortTerm { endstage::LoudnessMeter::silence },
+                           integrated { endstage::LoudnessMeter::silence },
+                           truePeak { endstage::LoudnessMeter::silence };
+    };
+
+    const Meters& getMeters() const noexcept { return meters; }
+    void requestMeterReset() noexcept { meterResetRequested = true; }
+
+    /** The strongest limiting since the last call, as a gain of 1 or less. */
+    float takeLimiterGain() noexcept { return lowestGain.exchange (1.0f); }
+
     juce::AudioProcessorValueTreeState state;
 
 private:
-    float targetGain (const std::atomic<float>& decibels) const noexcept;
+    endstage::Settings currentSettings() const noexcept;
 
     std::atomic<float>& inputDb;
-    std::atomic<float>& outputDb;
+    std::atomic<float>& softClipPercent;
+    std::atomic<float>& loudnessDb;
+    std::atomic<float>& ceilingDb;
     juce::AudioParameterBool* bypassParam;
 
-    endstage::SmoothedGain inputGain, outputGain;
+    endstage::MasteringChain chain;
+    Meters meters;
+    std::atomic<float> lowestGain { 1.0f };
+    std::atomic<bool> meterResetRequested { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EndstageProcessor)
 };

@@ -69,6 +69,13 @@ target_link_libraries(endstage_dsp_tests PRIVATE endstage_dsp)
 target_compile_options(endstage_dsp_tests PRIVATE -Wall -Wextra -Wconversion -Werror)
 add_test(NAME dsp COMMAND endstage_dsp_tests)
 
+foreach(tool Benchmark Render)
+    string(TOLOWER endstage_${tool} name)
+    add_executable(${name} tools/${tool}.cpp)
+    target_link_libraries(${name} PRIVATE endstage_dsp)
+    target_compile_options(${name} PRIVATE -Wall -Wextra -Wconversion -Werror)
+endforeach()
+
 add_executable(endstage_plugin_tests tests/PluginTests.cpp)
 target_link_libraries(endstage_plugin_tests PRIVATE Endstage endstage_dsp juce::juce_audio_utils)
 add_test(NAME plugin COMMAND endstage_plugin_tests)

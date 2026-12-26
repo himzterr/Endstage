@@ -1,32 +1,38 @@
 #pragma once
 
-#include <algorithm>
-#include <cmath>
+#include "Common.h"
+
 #include <functional>
 
 namespace endstage
 {
 
-inline float decibelsToGain (float decibels) noexcept
-{
-    return std::pow (10.0f, decibels * 0.05f);
-}
-
-/** A gain that ramps linearly to each new target, so knob moves never click. */
+/** A value that ramps linearly to each new target, so knob moves never click. */
 class SmoothedGain
 {
 public:
     void prepare (double sampleRate, double rampSeconds = 0.02) noexcept
     {
         rampLength = std::max (1, static_cast<int> (sampleRate * rampSeconds));
-        reset (target);
+        finish();
     }
 
-    /** Jumps straight to a gain, without a ramp. */
-    void reset (float gain) noexcept
+    /** Jumps straight to the target, without a ramp. */
+    void finish() noexcept
     {
-        current = target = gain;
+        current = target;
         remaining = 0;
+    }
+
+    float value() const noexcept { return current; }
+
+    /** Moves along the ramp and returns the new value. */
+    float skip (int numSamples) noexcept
+    {
+        const auto moved = std::min (remaining, numSamples);
+        remaining -= moved;
+        current = remaining == 0 ? target : current + step * static_cast<float> (moved);
+        return current;
     }
 
     void setTarget (float gain) noexcept
@@ -49,9 +55,7 @@ public:
                 for (int i = 0; i < numRamped; ++i)
                     channels[ch][i] *= current + step * static_cast<float> (i + 1);
 
-            remaining -= numRamped;
-            current = remaining == 0 ? target
-                                     : current + step * static_cast<float> (numRamped);
+            skip (numRamped);
         }
 
         if (numRamped == numSamples || std::equal_to<> {} (current, 1.0f))
