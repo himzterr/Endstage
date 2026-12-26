@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Interpolator.h"
+#include "KWeighting.h"
 
 namespace endstage
 {
@@ -18,22 +19,16 @@ public:
 
     void prepare (double sampleRate)
     {
-        // The standard gives coefficients for 48 kHz only; these are the matching analogue
-        // prototypes, so the curve stays right at every sample rate.
-        shelf = makeShelf (sampleRate);
-        highPass = makeHighPass (sampleRate);
+        weighting.prepare (sampleRate);
         stepLength = static_cast<int> (std::lround (sampleRate * 0.1));
         reset();
     }
 
     void reset() noexcept
     {
-        for (auto& c : channels)
-        {
-            c.shelfState = {};
-            c.highPassState = {};
-            c.interpolator.prepare();
-        }
+        weighting.reset();
+        for (auto& i : interpolators)
+            i.prepare();
 
         steps.fill (0.0);
         histogram.fill ({});
@@ -51,17 +46,11 @@ public:
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
-            auto& c = channels[static_cast<size_t> (ch)];
-            c.interpolator.process (input[ch], numSamples, phases);
+            interpolators[static_cast<size_t> (ch)].process (input[ch], numSamples, phases);
             accumulatePeaks (phases, peaks.data(), numSamples);
-
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const auto weighted = highPass.process (
-                    shelf.process (static_cast<double> (input[ch][i]), c.shelfState), c.highPassState);
-                energy[static_cast<size_t> (i)] += weighted * weighted;
-            }
         }
+
+        weighting.addPower (input, numChannels, numSamples, energy.data());
 
         for (size_t i = 0; i < static_cast<size_t> (numSamples); ++i)
         {
@@ -78,40 +67,6 @@ public:
     const Readings& get() const noexcept { return readings; }
 
 private:
-    struct State { double s1 = 0.0, s2 = 0.0; };
-
-    struct Biquad
-    {
-        double b0, b1, b2, a1, a2;
-
-        double process (double x, State& s) const noexcept
-        {
-            const auto y = b0 * x + s.s1;
-            s.s1 = b1 * x - a1 * y + s.s2;
-            s.s2 = b2 * x - a2 * y;
-            return y;
-        }
-    };
-
-    static Biquad makeShelf (double sampleRate) noexcept
-    {
-        const auto k = std::tan (pi * 1681.974450955533 / sampleRate);
-        const auto q = 0.7071752369554196;
-        const auto vh = std::pow (10.0, 3.999843853973347 / 20.0);
-        const auto vb = std::pow (vh, 0.4996667741545416);
-        const auto a0 = 1.0 + k / q + k * k;
-        return { (vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0,
-                 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0 };
-    }
-
-    static Biquad makeHighPass (double sampleRate) noexcept
-    {
-        const auto k = std::tan (pi * 38.13547087602444 / sampleRate);
-        const auto q = 0.5003270373238773;
-        const auto a0 = 1.0 + k / q + k * k;
-        return { 1.0, -2.0, 1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0 };
-    }
-
     static double toLufs (double power) noexcept
     {
         return power > 0.0 ? std::max<double> (silence, -0.691 + 10.0 * std::log10 (power)) : silence;
@@ -180,18 +135,12 @@ private:
 
     struct Bin { double power = 0.0, count = 0.0; };
 
-    struct Channel
-    {
-        State shelfState, highPassState;
-        PeakInterpolator interpolator;
-    };
-
     static constexpr int maxSteps = 30; // 3 seconds
 
-    std::array<Channel, maxChannels> channels;
+    KWeighting weighting;
+    std::array<PeakInterpolator, maxChannels> interpolators;
     std::array<double, maxSteps> steps {};
     std::array<Bin, numBins> histogram {};
-    Biquad shelf {}, highPass {};
     double stepEnergy = 0.0;
     int stepLength = 4800, samplesInStep = 0, numSteps = 0, nextStep = 0;
     float highestPeak = 0.0f;

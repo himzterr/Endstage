@@ -5,6 +5,7 @@
 #include "Limiter.h"
 #include "LoudnessMeter.h"
 #include "SoftClipper.h"
+#include "VolumeMatch.h"
 #include "Warmth.h"
 #include "Width.h"
 
@@ -23,6 +24,7 @@ struct Settings
     float loudnessDb = 0.0f; ///< gain into the clipper and limiter
     float ceilingDb = -1.0f; ///< highest true peak allowed out
     bool bypassed = false;
+    bool matchVolume = false; ///< for comparing with bypass: turns the louder of the two down
 };
 
 /** The whole signal path. Knows nothing about plugins or JUCE. */
@@ -39,6 +41,7 @@ public:
         clipper.prepare();
         limiter.prepare (sampleRate);
         meter.prepare (sampleRate);
+        match.prepare (sampleRate);
 
         for (auto& d : dryDelays)
             d.prepare (latency());
@@ -66,7 +69,7 @@ public:
             for (int ch = 0; ch < numChannels; ++ch)
                 chunk[static_cast<size_t> (ch)] = io[ch] + start;
 
-            processChunk (chunk.data(), numChannels, std::min (chunkSize, numSamples - start));
+            processChunk (chunk.data(), numChannels, std::min (chunkSize, numSamples - start), settings);
         }
     }
 
@@ -95,9 +98,10 @@ private:
         wetMix.setTarget (s.bypassed ? 0.0f : 1.0f);
     }
 
-    void processChunk (float* const* io, int numChannels, int numSamples) noexcept
+    void processChunk (float* const* io, int numChannels, int numSamples, const Settings& settings) noexcept
     {
         std::array<std::array<float, chunkSize>, maxChannels> dry;
+        std::array<float*, maxChannels> dryPointers { dry[0].data(), dry[1].data() };
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
@@ -120,6 +124,14 @@ private:
         clipper.process (io, numChannels, numSamples, clipLevel.skip (numSamples), clipAmount.skip (numSamples));
         lowestGain = std::min (lowestGain, limiter.process (io, numChannels, numSamples, ceiling.skip (numSamples)));
 
+        // Measured before volume matching, so the readings stay true during a comparison.
+        if (! settings.bypassed)
+            meter.process (io, numChannels, numSamples);
+        else
+            meter.process (dryPointers.data(), numChannels, numSamples);
+
+        match.process (dryPointers.data(), io, numChannels, numSamples, settings.matchVolume);
+
         // Bypass fades to the equally delayed original, so it never clicks or shifts in time.
         const auto from = wetMix.value();
         const auto to = wetMix.skip (numSamples);
@@ -132,8 +144,6 @@ private:
                     const auto wet = from + (to - from) * static_cast<float> (i + 1) / static_cast<float> (numSamples);
                     io[ch][i] = original + wet * (io[ch][i] - original);
                 }
-
-        meter.process (io, numChannels, numSamples);
     }
 
     SmoothedGain input, loudness, ceiling, clipLevel, clipAmount, wetMix;
@@ -144,6 +154,7 @@ private:
     SoftClipper clipper;
     Limiter limiter;
     LoudnessMeter meter;
+    VolumeMatch match;
     std::array<Delay, maxChannels> dryDelays;
     float lowestGain = 1.0f, strongestGlue = 0.0f;
 };

@@ -67,7 +67,7 @@ enable_testing()
 add_executable(endstage_dsp_tests tests/DspTests.cpp)
 target_link_libraries(endstage_dsp_tests PRIVATE endstage_dsp)
 target_compile_options(endstage_dsp_tests PRIVATE -Wall -Wextra -Wconversion -Werror)
-foreach(group gain meter loudness clipper eq glue warmth width chain)
+foreach(group gain meter loudness clipper eq glue warmth width chain analysis match)
     add_test(NAME dsp_${group} COMMAND endstage_dsp_tests ${group})
 endforeach()
 

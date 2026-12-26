@@ -1,4 +1,4 @@
-#include <endstage/MasteringChain.h>
+#include <endstage/Analysis.h>
 
 #include <complex>
 #include <cstdio>
@@ -604,6 +604,112 @@ void testWholeChain()
     const auto settled = render (loud, 48000.0, all);
     check (std::all_of (settled.left.begin(), settled.left.end(), [] (float v) { return std::isfinite (v); }), "everything on stays finite");
 }
+/** Noise with exactly the tone a template aims for, optionally changed by an EQ. */
+endstage::analysis::Audio shapedNoise (const endstage::Template& t, double sampleRate, const endstage::Equaliser::Settings& change, double level)
+{
+    // Built from many sines, three per third-octave band, so its tone is known exactly.
+    std::mt19937 random (3);
+    std::uniform_real_distribution<double> angle (0.0, 2.0 * endstage::pi);
+    Stereo s { Signal (static_cast<size_t> (6.0 * sampleRate)), Signal (static_cast<size_t> (6.0 * sampleRate)) };
+
+    for (size_t b = 0; b < endstage::bands::count; ++b)
+        for (const auto detune : { 0.92, 1.0, 1.08 })
+        {
+            const auto amplitude = level * std::pow (10.0, endstage::toneTarget (t, endstage::bands::centre (b)) / 20.0);
+            const auto step = 2.0 * endstage::pi * endstage::bands::centre (b) * detune / sampleRate;
+            const auto a = angle (random), c = angle (random);
+            for (size_t i = 0; i < s.left.size(); ++i)
+            {
+                s.left[i] += static_cast<float> (amplitude * std::sin (step * static_cast<double> (i) + a));
+                s.right[i] += static_cast<float> (amplitude * std::sin (step * static_cast<double> (i) + c));
+            }
+        }
+
+    s = through<endstage::Equaliser> (s, sampleRate, change);
+    return { s.left, s.right, sampleRate, 2 };
+}
+
+void testAnalysis()
+{
+    using namespace endstage;
+    const auto& pop = templates[1];
+
+    for (const auto sampleRate : { 44100.0, 96000.0 })
+    {
+        const auto even = analysis::suggestTone (analysis::measureTone (shapedNoise (pop, sampleRate, {}, 0.02)), pop);
+        std::printf ("      %.0f Hz, already on target: low %.1f, mid %.1f, high %.1f dB\n", sampleRate,
+                     static_cast<double> (even.lowDb), static_cast<double> (even.midDb), static_cast<double> (even.highDb));
+        check (std::abs (even.lowDb) + std::abs (even.midDb) + std::abs (even.highDb) < 0.7f, "a balanced track gets almost no EQ");
+
+        const auto fix = analysis::suggestTone (
+            analysis::measureTone (shapedNoise (pop, sampleRate, { .lowDb = 2.5f, .midDb = 2.0f, .highDb = -2.5f, .midHz = 400.0f }, 0.02)), pop);
+        std::printf ("      boomy, muddy, dull track: low %.1f, mid %.1f at %.0f Hz, high %.1f dB\n", static_cast<double> (fix.lowDb),
+                     static_cast<double> (fix.midDb), static_cast<double> (fix.midHz), static_cast<double> (fix.highDb));
+        check (within (static_cast<double> (fix.lowDb), -2.5, 0.8, 0.8) && within (static_cast<double> (fix.midDb), -2.0, 0.8, 0.8)
+                   && within (static_cast<double> (fix.highDb), 2.5, 0.8, 0.8) && fix.midHz > 280.0f && fix.midHz < 560.0f,
+               "Analyse finds and corrects known tone problems");
+    }
+
+    const auto extreme = analysis::suggestTone (analysis::measureTone (shapedNoise (pop, 48000.0, { .lowDb = 6.0f, .highDb = -6.0f }, 0.02)), pop);
+    check (extreme.lowDb >= -3.0f && extreme.highDb <= 3.0f && extreme.lowDb < -2.0f && extreme.highDb > 2.0f, "suggestions never exceed 3 dB");
+
+    const auto audio = shapedNoise (pop, 48000.0, {}, 0.01);
+    for (const auto& target : { targets[0], targets[1], targets[2] })
+        for (const auto level : { 0.25f, 4.0f }) // a quiet mix and a loud one
+        {
+            auto scaled = audio;
+            for (auto* side : { &scaled.left, &scaled.right })
+                for (auto& v : *side)
+                    v *= level;
+            Settings settings { .glue = { .amount = 0.3f }, .warmth = { .amount = 0.3f }, .softClip = 0.3f, .ceilingDb = target.ceilingDb };
+            settings.inputDb = analysis::suggestInput (analysis::measureLoudness (scaled));
+            const auto s = analysis::suggestLoudness (scaled, settings, target.lufs, [] { return false; });
+            std::printf ("      %s: input %+.1f dB, loudness %.1f dB gives %.2f LUFS\n", target.name, static_cast<double> (settings.inputDb),
+                         static_cast<double> (s.loudnessDb), static_cast<double> (s.lufs));
+            check (std::abs (s.lufs - target.lufs) < 0.3f, "the suggested loudness lands on the target");
+        }
+
+    for (const auto& t : templates)
+        check (t.glue <= 1.0f && t.warmth <= 1.0f && t.softClip <= 1.0f && t.width <= 1.3f && t.lowCutHz <= 40.0f, t.name);
+}
+
+void testVolumeMatch()
+{
+    using endstage::Settings;
+    const auto noise = shapedNoise (endstage::templates[1], 48000.0, {}, 0.02);
+    const Stereo audio { noise.left, noise.right };
+    const auto loudness = [] (Stereo s)
+    {
+        s.left.erase (s.left.begin(), s.left.begin() + 96000);
+        s.right.erase (s.right.begin(), s.right.begin() + 96000);
+        return static_cast<double> (measure (s, 48000.0).integrated);
+    };
+
+    for (const auto gain : { 9.0f, -6.0f }) // a master louder than the original, and a quieter one
+    {
+        Settings settings { .inputDb = gain, .matchVolume = true };
+        const auto mastered = render (audio, 48000.0, settings);
+        settings.bypassed = true;
+        const auto original = render (audio, 48000.0, settings);
+        std::printf ("      %+.0f dB master: %.2f LUFS against %.2f for the original\n", static_cast<double> (gain), loudness (mastered), loudness (original));
+        check (std::abs (loudness (mastered) - loudness (original)) < 0.2, "volume match makes both equally loud");
+        check (loudness (mastered) < loudness (audio) + 0.2, "volume match only ever turns down");
+    }
+
+    const Settings off { .loudnessDb = 6.0f };
+    auto toggled = audio;
+    endstage::MasteringChain chain;
+    chain.prepare (48000.0, off);
+    int position = 0;
+    inChunks (toggled, 512, [&] (float* const* io, int n)
+    {
+        auto s = off;
+        s.matchVolume = position > 48000 && position < 144000;
+        chain.process (io, 2, n, s);
+        position += n;
+    });
+    check (std::equal_to<> {} (toggled.left.back(), render (audio, 48000.0, off).left.back()), "turning volume match off restores the exact master");
+}
 } // namespace
 
 /** Runs every group, or only the one named, so CTest can run them side by side. */
@@ -612,7 +718,8 @@ int main (int argc, char** argv)
     struct Group { const char* name; void (*run)(); };
     constexpr Group groups[] { { "gain", testSmoothedGain }, { "meter", testLoudnessMeter }, { "loudness", testChain },
                                { "clipper", testClipperAliasing }, { "eq", testEqualiser }, { "glue", testGlue },
-                               { "warmth", testWarmth }, { "width", testWidth }, { "chain", testWholeChain } };
+                               { "warmth", testWarmth }, { "width", testWidth }, { "chain", testWholeChain },
+                               { "analysis", testAnalysis }, { "match", testVolumeMatch } };
     bool found = false;
 
     for (const auto& group : groups)

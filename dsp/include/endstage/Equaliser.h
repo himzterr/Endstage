@@ -9,6 +9,9 @@ namespace endstage
 class Equaliser
 {
 public:
+    static constexpr float lowHz = 100.0f, highHz = 8000.0f;
+    static constexpr double shelfQ = 0.7, midQ = 0.8;
+
     struct Settings
     {
         bool on = true;
@@ -34,9 +37,9 @@ public:
     {
         lowCut.setTarget (s.on ? s.lowCutHz : 0.0f);
         tone.setTarget (s.on ? s.toneDb : 0.0f, 700.0f);
-        low.setTarget (s.on ? s.lowDb : 0.0f, 100.0f);
+        low.setTarget (s.on ? s.lowDb : 0.0f, lowHz);
         mid.setTarget (s.on ? s.midDb : 0.0f, s.midHz);
-        high.setTarget (s.on ? s.highDb : 0.0f, 8000.0f);
+        high.setTarget (s.on ? s.highDb : 0.0f, highHz);
     }
 
     void process (float* const* io, int numChannels, int numSamples) noexcept
@@ -48,7 +51,7 @@ public:
 
 private:
     LowCut lowCut;
-    GainBand tone { Shape::tilt, 0.5 }, low { Shape::lowShelf, 0.7 }, mid { Shape::bell, 0.8 }, high { Shape::highShelf, 0.7 };
+    GainBand tone { Shape::tilt, 0.5 }, low { Shape::lowShelf, shelfQ }, mid { Shape::bell, midQ }, high { Shape::highShelf, shelfQ };
 };
 
 } // namespace endstage
