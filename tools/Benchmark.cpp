@@ -44,8 +44,17 @@ int main()
                      name, 100.0 * total / seconds, 100.0 * worst * sampleRate / blockSize);
     };
 
+    const endstage::Equaliser::Settings fullEq { .lowCutHz = 30.0f, .toneDb = 1.0f, .lowDb = 2.0f, .midDb = -2.0f, .highDb = 2.0f };
+
     run ("(warm-up)", {});
     run ("Everything idle", { .inputDb = -20.0f });
+    run ("EQ, all bands", { .inputDb = -20.0f, .eq = fullEq });
+    run ("Glue", { .inputDb = -20.0f, .glue = { .amount = 0.5f } });
+    run ("Warmth, tape", { .inputDb = -20.0f, .warmth = { .amount = 0.5f } });
+    run ("Warmth, tube", { .inputDb = -20.0f, .warmth = { .amount = 0.5f, .type = endstage::Warmth::Type::tube } });
+    run ("Width and mono bass", { .inputDb = -20.0f, .width = { .width = 1.2f, .monoBassHz = 120.0f } });
     run ("Limiting", { .loudnessDb = 12.0f });
     run ("Soft clip and limiting", { .softClip = 0.7f, .loudnessDb = 12.0f });
+    run ("Everything on", { .eq = fullEq, .glue = { .amount = 0.5f }, .warmth = { .amount = 0.5f },
+                            .width = { .width = 1.2f, .monoBassHz = 120.0f }, .softClip = 0.7f, .loudnessDb = 12.0f });
 }

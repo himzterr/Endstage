@@ -1,9 +1,11 @@
 #include <endstage/MasteringChain.h>
 
+#include <complex>
 #include <cstdio>
 #include <functional>
 #include <limits>
 #include <random>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -313,24 +315,29 @@ void testChain()
     check (finite && std::abs (repaired.left[90000]) > 0.0f, "invalid input samples do not break the output");
 }
 
+/** Level in dB of one frequency, measured after the first 0.1 s. */
+double toneLevel (const Signal& s, double sampleRate, double frequency)
+{
+    double re = 0.0, im = 0.0, window = 0.0;
+    const auto first = static_cast<size_t> (0.1 * sampleRate);
+    const auto length = static_cast<double> (s.size() - first);
+    for (size_t i = first; i < s.size(); ++i)
+    {
+        const auto w = 0.5 - 0.5 * std::cos (2.0 * endstage::pi * static_cast<double> (i - first) / length);
+        const auto angle = 2.0 * endstage::pi * frequency * static_cast<double> (i) / sampleRate;
+        re += w * static_cast<double> (s[i]) * std::cos (angle);
+        im += w * static_cast<double> (s[i]) * std::sin (angle);
+        window += w;
+    }
+    return 20.0 * std::log10 (2.0 * std::hypot (re, im) / window + 1.0e-12);
+}
+
 /** A clipped high tone creates harmonics above the audible range; they must not fold back as false notes. */
 void testClipperAliasing()
 {
     constexpr double sampleRate = 48000.0, frequency = 7000.0;
     const auto tone = sine (sampleRate, frequency, 1.0, 1.0);
-    const auto level = [&] (const Signal& s, double f)
-    {
-        double re = 0.0, im = 0.0, window = 0.0;
-        for (size_t i = 4800; i < 43200; ++i)
-        {
-            const auto w = 0.5 - 0.5 * std::cos (2.0 * endstage::pi * static_cast<double> (i - 4800) / 38400.0);
-            const auto angle = 2.0 * endstage::pi * f * static_cast<double> (i) / sampleRate;
-            re += w * static_cast<double> (s[i]) * std::cos (angle);
-            im += w * static_cast<double> (s[i]) * std::sin (angle);
-            window += w;
-        }
-        return 20.0 * std::log10 (2.0 * std::hypot (re, im) / window + 1.0e-12);
-    };
+    const auto level = [] (const Signal& s, double f) { return toneLevel (s, sampleRate, f); };
 
     Stereo clipped { tone, tone };
     endstage::SoftClipper clipper;
@@ -350,14 +357,272 @@ void testClipperAliasing()
         check (ours < -65.0, "clipping adds no audible false tones");
     }
 }
+/** Runs audio through one section of the chain on its own. */
+template <typename Section>
+Stereo through (Stereo s, double sampleRate, const typename Section::Settings& settings)
+{
+    Section section;
+    section.prepare (sampleRate, settings);
+    inChunks (s, endstage::chunkSize, [&] (float* const* io, int n) { section.process (io, 2, n); });
+    return s;
+}
+
+using Complex = std::complex<double>;
+
+void testEqualiser()
+{
+    using Settings = endstage::Equaliser::Settings;
+
+    // Textbook analogue filters, written independently of the design code.
+    const auto bell = [] (Complex s, double a, double q) { return (s * s + s * (a / q) + 1.0) / (s * s + s / (a * q) + 1.0); };
+    const auto lowShelf = [] (Complex s, double a, double q)
+    {
+        const auto m = s * (std::sqrt (a) / q);
+        return a * (s * s + m + a) / (a * s * s + m + 1.0);
+    };
+
+    struct Case { const char* name; Settings settings; std::function<Complex (double)> analogue; double limit; };
+    const auto at = [] (double f, double centre) { return Complex (0.0, f / centre); };
+    const auto up = std::pow (10.0, 6.0 / 40.0), down = 1.0 / up;
+
+    const std::vector<Case> cases {
+        { "Low +6 dB", { .lowDb = 6.0f }, [&] (double f) { return lowShelf (at (f, 100.0), up, 0.7); }, 0.1 },
+        { "Low -6 dB", { .lowDb = -6.0f }, [&] (double f) { return lowShelf (at (f, 100.0), down, 0.7); }, 0.1 },
+        { "Mid +6 dB at 300 Hz", { .midDb = 6.0f, .midHz = 300.0f }, [&] (double f) { return bell (at (f, 300.0), up, 0.8); }, 0.1 },
+        { "Mid -6 dB at 6 kHz", { .midDb = -6.0f, .midHz = 6000.0f }, [&] (double f) { return bell (at (f, 6000.0), down, 0.8); }, 0.5 },
+        { "High +6 dB", { .highDb = 6.0f }, [&] (double f) { return lowShelf (1.0 / at (f, 8000.0), up, 0.7); }, 0.5 },
+        { "High -6 dB", { .highDb = -6.0f }, [&] (double f) { return lowShelf (1.0 / at (f, 8000.0), down, 0.7); }, 0.5 },
+        { "Tone +6 dB", { .toneDb = 6.0f }, [&] (double f) { return lowShelf (1.0 / at (f, 700.0), up, 0.5) / up; }, 0.1 },
+        { "Low cut 30 Hz", { .lowCutHz = 30.0f }, [&] (double f) { const auto s = at (f, 30.0); return s * s / (s * s + std::sqrt (2.0) * s + 1.0); }, 0.1 },
+    };
+
+    for (const auto sampleRate : { 44100.0, 48000.0, 96000.0 })
+        for (const auto& c : cases)
+        {
+            Stereo impulse { Signal (static_cast<size_t> (sampleRate)), Signal (static_cast<size_t> (sampleRate)) };
+            impulse.left[0] = impulse.right[0] = 1.0f;
+            const auto out = through<endstage::Equaliser> (impulse, sampleRate, c.settings);
+
+            double worst = 0.0;
+            for (double f = 20.0; f < 20001.0; f *= std::pow (1000.0, 1.0 / 30.0))
+            {
+                Complex sum;
+                for (size_t i = 0; i < out.left.size(); ++i)
+                    sum += static_cast<double> (out.left[i]) * std::polar (1.0, -2.0 * endstage::pi * f * static_cast<double> (i) / sampleRate);
+                worst = std::max (worst, std::abs (20.0 * std::log10 (std::abs (sum) / std::abs (c.analogue (f)))));
+            }
+            std::printf ("      %.0f Hz, %s: at most %.3f dB from the analogue curve, 20 Hz to 20 kHz\n", sampleRate, c.name, worst);
+            check (worst < c.limit && out.left == out.right, "EQ band follows the analogue curve, equally on both sides");
+        }
+}
+
+double rms (const Signal& s, double from, double to)
+{
+    const auto first = static_cast<size_t> (from * 48000.0), last = static_cast<size_t> (to * 48000.0);
+    double sum = 0.0;
+    for (auto i = first; i < last; ++i)
+        sum += static_cast<double> (s[i]) * static_cast<double> (s[i]);
+    return 10.0 * std::log10 (sum / static_cast<double> (last - first) + 1.0e-20);
+}
+
+void testGlue()
+{
+    using endstage::Glue;
+    const auto change = [] (double frequency, double db, Glue::Settings settings)
+    {
+        const auto tone = sine (48000.0, frequency, 5.0, std::pow (10.0, db / 20.0));
+        return rms (through<Glue> ({ tone, tone }, 48000.0, settings).left, 4.0, 5.0) - rms (tone, 4.0, 5.0);
+    };
+
+    const auto loud = change (1000.0, 0.0, { .amount = 1.0f }), typical = change (1000.0, -12.0, { .amount = 1.0f });
+    std::printf ("      at 100%%: a 0 dB tone changes by %.2f dB, a -12 dB tone by %.2f dB\n", loud, typical);
+    check (within (typical, 0.0, 0.2, 0.2), "make-up gain keeps a typical level unchanged");
+    check (within (loud - typical, -6.0, 0.3, 0.3), "12 dB more input gives 6 dB more output: a 2:1 ratio");
+
+    const auto half = change (1000.0, 0.0, { .amount = 1.0f, .mix = 0.5f });
+    check (half > loud + 0.5 && half < 0.0, "mix blends in the uncompressed signal");
+    check (std::abs (change (1000.0, 0.0, { .amount = 1.0f, .mix = 0.0f })) < 0.001, "0% mix changes nothing");
+    check (change (40.0, 0.0, { .amount = 1.0f }) > loud + 3.0, "deep bass triggers far less compression");
+
+    for (const auto f : { 60.0, 100.0, 200.0 })
+    {
+        const auto tone = sine (48000.0, f, 5.0, 0.7);
+        auto out = through<Glue> ({ tone, tone }, 48000.0, { .amount = 1.0f }).left;
+        out.erase (out.begin(), out.begin() + 3 * 48000);
+        const auto distortion = std::max (toneLevel (out, 48000.0, 2.0 * f), toneLevel (out, 48000.0, 3.0 * f)) - toneLevel (out, 48000.0, f);
+        std::printf ("      %.0f Hz bass at 100%%: distortion %.1f dB\n", f, distortion);
+        check (distortion < -50.0, "heavy compression keeps bass clean");
+    }
+
+    const auto left = sine (48000.0, 500.0, 1.0, 0.9);
+    auto right = left;
+    for (auto& v : right)
+        v *= 0.5f;
+    const auto out = through<Glue> ({ left, right }, 48000.0, { .amount = 1.0f });
+    float drift = 0.0f;
+    for (size_t i = 0; i < left.size(); ++i)
+        drift = std::max (drift, std::abs (out.left[i] - 2.0f * out.right[i]));
+    check (drift < 1.0e-5f, "compression keeps the left/right balance");
+}
+
+void testWarmth()
+{
+    using endstage::Warmth;
+    const auto tape = Warmth::Settings { .amount = 1.0f }, tube = Warmth::Settings { .amount = 1.0f, .type = Warmth::Type::tube };
+
+    const auto tone = sine (48000.0, 1000.0, 1.0, 0.5);
+    const auto harmonic = [&] (const Warmth::Settings& s, int n)
+    {
+        const auto out = through<Warmth> ({ tone, tone }, 48000.0, s).left;
+        return toneLevel (out, 48000.0, 1000.0 * n) - toneLevel (out, 48000.0, 1000.0);
+    };
+    std::printf ("      -6 dB tone at 100%%: tape 2nd %.1f, 3rd %.1f dB; tube 2nd %.1f, 3rd %.1f dB\n",
+                 harmonic (tape, 2), harmonic (tape, 3), harmonic (tube, 2), harmonic (tube, 3));
+    check (harmonic (tape, 2) < -90.0 && within (harmonic (tape, 3), -32.0, 4.0, 4.0), "tape adds the third harmonic");
+    check (within (harmonic (tube, 2), -29.0, 4.0, 4.0) && harmonic (tube, 3) < harmonic (tube, 2) - 6.0, "tube adds mostly the second harmonic");
+
+    const auto out = through<Warmth> ({ tone, tone }, 48000.0, tube).left;
+    double sum = 0.0;
+    for (size_t i = 24000; i < out.size(); ++i)
+        sum += static_cast<double> (out[i]);
+    check (std::abs (sum / 24000.0) < 0.0005, "tube does not shift the centre line");
+
+    // 15 kHz: its harmonics lie above hearing, so anything else audible is a false tone.
+    for (const auto& s : { tape, tube })
+        for (const auto peak : { 0.5, 1.0 })
+        {
+            const auto high = sine (48000.0, 15000.0, 1.0, peak);
+            const auto warm = through<Warmth> ({ high, high }, 48000.0, s).left;
+            double worst = -200.0;
+            for (double f = 500.0; f < 20001.0; f += 500.0)
+                if (std::abs (f - 15000.0) > 1.0)
+                    worst = std::max (worst, toneLevel (warm, 48000.0, f) - toneLevel (warm, 48000.0, 15000.0));
+            std::printf ("      15 kHz tone at %.0f dB, %s 100%%: worst false tone %.1f dB\n", 20.0 * std::log10 (peak),
+                         s.type == Warmth::Type::tape ? "tape" : "tube", worst);
+            check (worst < (peak < 0.9 ? -80.0 : -60.0), "warmth adds no audible false tones");
+        }
+}
+
+void testWidth()
+{
+    using endstage::Width;
+    const auto s = stressSignal (48000.0, 1.0);
+
+    const auto wide = through<Width> (s, 48000.0, { .width = 1.7f, .monoBassHz = 150.0f });
+    float difference = 0.0f;
+    for (size_t i = 0; i < s.left.size(); ++i)
+        difference = std::max (difference, std::abs ((wide.left[i] + wide.right[i]) - (s.left[i] + s.right[i])));
+    check (difference < 1.0e-5f, "width never changes the mono sum");
+
+    const auto mono = through<Width> (s, 48000.0, { .width = 0.0f });
+    difference = 0.0f;
+    for (size_t i = 0; i < s.left.size(); ++i)
+        difference = std::max (difference, std::abs (mono.left[i] - mono.right[i]));
+    check (difference < 1.0e-6f, "0% width is mono");
+
+    const auto sideChange = [] (double f)
+    {
+        const auto tone = sine (48000.0, f, 1.0, 0.5);
+        auto opposite = tone;
+        for (auto& v : opposite)
+            v = -v;
+        return toneLevel (through<Width> ({ tone, opposite }, 48000.0, { .monoBassHz = 120.0f }).left, 48000.0, f) - toneLevel (tone, 48000.0, f);
+    };
+    check (sideChange (30.0) < -20.0 && within (sideChange (120.0), -3.0, 0.1, 0.1) && sideChange (1000.0) > -0.05,
+           "mono bass removes stereo difference only from the lows");
+}
+
+void testWholeChain()
+{
+    using endstage::Settings;
+    using endstage::Warmth;
+    Settings all { .inputDb = 1.0f,
+                   .eq = { .lowCutHz = 30.0f, .toneDb = 2.0f, .lowDb = 3.0f, .midDb = -3.0f, .highDb = 4.0f, .midHz = 400.0f },
+                   .glue = { .amount = 0.7f, .mix = 0.8f },
+                   .warmth = { .amount = 0.8f },
+                   .width = { .width = 1.4f, .monoBassHz = 120.0f },
+                   .softClip = 0.5f,
+                   .loudnessDb = 8.0f };
+
+    const auto loud = stressSignal (48000.0, 2.0);
+    const auto a = render (loud, 48000.0, all, 512), b = render (loud, 48000.0, all, 37);
+    float difference = 0.0f;
+    for (size_t i = 0; i < a.left.size(); ++i)
+        difference = std::max (difference, std::abs (a.left[i] - b.left[i]));
+    check (difference < 1.0e-4f, "with everything on, the result does not depend on the host's block size");
+
+    for (const auto sampleRate : { 44100.0, 48000.0, 96000.0 })
+        for (const auto type : { Warmth::Type::tape, Warmth::Type::tube })
+        {
+            const auto harsh = stressSignal (sampleRate, 1.0);
+            all.warmth.type = type;
+            const auto out = render ({ audibleBand (harsh.left, sampleRate), audibleBand (harsh.right, sampleRate) }, sampleRate, all);
+            const auto peak = std::max (referenceTruePeak (out.left), referenceTruePeak (out.right));
+            std::printf ("      %.0f Hz, everything on: true peak %.3f dBTP\n", sampleRate, peak);
+            check (peak <= -1.0, "with everything on, true peak stays under the ceiling");
+        }
+
+    auto off = all;
+    off.inputDb = off.softClip = off.loudnessDb = 0.0f;
+    off.eq.on = off.glue.on = off.warmth.on = off.width.on = false;
+    auto quiet = loud;
+    for (auto* side : { &quiet.left, &quiet.right })
+        for (auto& v : *side)
+            v *= 0.1f;
+    check (isDelayedCopy (quiet.left, render (quiet, 48000.0, off).left, latencyAt (48000.0)), "switched-off sections are skipped bit for bit");
+
+    // Turn everything on, change type, then off again while a pure tone plays; a click would show up as high frequencies.
+    auto on = all;
+    on.softClip = on.loudnessDb = on.inputDb = 0.0f;
+    on.warmth.type = Warmth::Type::tape;
+    auto other = on;
+    other.warmth.type = Warmth::Type::tube;
+    other.eq.midHz = 4000.0f;
+    other.eq.midDb = 5.0f;
+    Stereo moving { sine (48000.0, 200.0, 4.0, 0.3), sine (48000.0, 200.0, 4.0, 0.3, 0.5) };
+    endstage::MasteringChain chain;
+    chain.prepare (48000.0, off);
+    int position = 0;
+    inChunks (moving, 256, [&] (float* const* io, int n)
+    {
+        const auto t = position / 48000.0;
+        chain.process (io, 2, n, t < 1.0 ? off : t < 2.0 ? on : t < 3.0 ? other : off);
+        position += n;
+    });
+
+    endstage::Biquad highs, highs2;
+    highs.reset (endstage::design::highPass (48000.0, 6000.0));
+    highs2.reset (endstage::design::highPass (48000.0, 6000.0));
+    auto remainder = moving;
+    inChunks (remainder, 64, [&] (float* const* io, int n) { highs.process (io, 2, n); highs2.process (io, 2, n); });
+    float click = 0.0f;
+    for (size_t i = 24000; i < remainder.left.size(); ++i)
+        click = std::max (click, std::abs (remainder.left[i]));
+    std::printf ("      switching every section on, over and off: loudest click %.1f dB\n", 20.0 * std::log10 (static_cast<double> (click)));
+    check (click < 0.0005f, "switching sections and types never clicks");
+
+    const auto settled = render (loud, 48000.0, all);
+    check (std::all_of (settled.left.begin(), settled.left.end(), [] (float v) { return std::isfinite (v); }), "everything on stays finite");
+}
 } // namespace
 
-int main()
+/** Runs every group, or only the one named, so CTest can run them side by side. */
+int main (int argc, char** argv)
 {
-    testSmoothedGain();
-    testLoudnessMeter();
-    testChain();
-    testClipperAliasing();
+    struct Group { const char* name; void (*run)(); };
+    constexpr Group groups[] { { "gain", testSmoothedGain }, { "meter", testLoudnessMeter }, { "loudness", testChain },
+                               { "clipper", testClipperAliasing }, { "eq", testEqualiser }, { "glue", testGlue },
+                               { "warmth", testWarmth }, { "width", testWidth }, { "chain", testWholeChain } };
+    bool found = false;
+
+    for (const auto& group : groups)
+        if (argc < 2 || std::string_view (argv[1]) == group.name)
+        {
+            group.run();
+            found = true;
+        }
+
+    check (found, "test group exists");
     std::printf ("%d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

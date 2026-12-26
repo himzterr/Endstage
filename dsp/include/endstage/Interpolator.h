@@ -92,6 +92,65 @@ private:
     History history;
 };
 
+/** The way back from Interpolator: filters out everything above the original range, then adds the
+    result to `io`. Together they delay by numTaps - 1 samples.
+*/
+template <int numTaps, int factor>
+class Decimator
+{
+public:
+    static constexpr int latency = numTaps / 2 - 1;
+
+    using Phases = typename Interpolator<numTaps, factor>::Phases;
+
+    Decimator()
+    {
+        for (size_t p = 1; p < factor; ++p)
+        {
+            double sum = 0.0;
+            std::array<double, numTaps> taps {};
+
+            for (int k = 0; k < numTaps; ++k)
+                sum += taps[static_cast<size_t> (k)]
+                    = windowedSinc (k - numTaps / 2 + static_cast<double> (p) / factor, numTaps / 2, 6.0);
+
+            for (size_t k = 0; k < numTaps; ++k)
+                coefficients[p][k] = static_cast<float> (taps[k] / (sum * factor));
+        }
+    }
+
+    void prepare()
+    {
+        for (auto& h : histories)
+            h.prepare (numTaps - 1);
+    }
+
+    void addTo (float* io, const Phases& phases, int numSamples) noexcept
+    {
+        for (size_t p = 0; p < factor; ++p)
+        {
+            const auto* x = histories[p].push (phases[p].data(), numSamples);
+
+            if (p == 0) // this phase lines up with the output samples, so only one tap is not zero
+                for (int i = 0; i < numSamples; ++i)
+                    io[i] += x[i + numTaps / 2] * (1.0f / factor);
+            else
+                for (int k = 0; k < numTaps; ++k)
+                {
+                    const auto c = coefficients[p][static_cast<size_t> (k)];
+                    for (int i = 0; i < numSamples; ++i)
+                        io[i] += c * x[i + k];
+                }
+
+            histories[p].advance (numSamples);
+        }
+    }
+
+private:
+    std::array<std::array<float, numTaps>, factor> coefficients {};
+    std::array<History, factor> histories;
+};
+
 // Shorter filters under-read peaks near 20 kHz; 8x oversampling costs far more for the same result.
 using PeakInterpolator = Interpolator<48>;
 

@@ -17,30 +17,13 @@ class SoftClipper
 public:
     static constexpr int latency = numTaps - 1;
 
-    SoftClipper()
-    {
-        for (size_t p = 0; p < 4; ++p)
-        {
-            double sum = 0.0;
-            std::array<double, numTaps> taps {};
-
-            for (int k = 0; k < numTaps; ++k)
-                sum += taps[static_cast<size_t> (k)]
-                    = windowedSinc (k - numTaps / 2 + 0.25 * static_cast<double> (p), numTaps / 2, 6.0);
-
-            for (size_t k = 0; k < numTaps; ++k)
-                decimation[p][k] = static_cast<float> (0.25 * taps[k] / sum);
-        }
-    }
-
     void prepare()
     {
         for (auto& c : channels)
         {
             c.interpolator.prepare();
             c.dry.prepare (latency);
-            for (auto& h : c.excess)
-                h.prepare (numTaps - 1);
+            c.decimator.prepare();
             c.silentSamples = numTaps;
         }
     }
@@ -58,7 +41,7 @@ private:
     struct Channel
     {
         Interpolator<numTaps> interpolator;
-        std::array<History, 4> excess;
+        Decimator<numTaps, 4> decimator;
         Delay dry;
         int silentSamples = numTaps;
     };
@@ -87,7 +70,7 @@ private:
             for (auto& phase : phases)
                 for (size_t i = 0; i < static_cast<size_t> (numSamples); ++i)
                 {
-                    phase[i] = amount * excessOf (phase[i], level, inverseLevel);
+                    phase[i] = -amount * excessOf (phase[i], level, inverseLevel);
                     largest = std::max (largest, std::abs (phase[i]));
                 }
         }
@@ -103,22 +86,9 @@ private:
                 phase.fill (0.0f);
         }
 
-        for (size_t p = 0; p < 4; ++p)
-        {
-            const auto* x = c.excess[p].push (phases[p].data(), numSamples);
-
-            for (int k = 0; k < numTaps; ++k)
-            {
-                const auto g = decimation[p][static_cast<size_t> (k)];
-                for (int i = 0; i < numSamples; ++i)
-                    io[i] -= g * x[i + k];
-            }
-
-            c.excess[p].advance (numSamples);
-        }
+        c.decimator.addTo (io, phases, numSamples);
     }
 
-    std::array<std::array<float, numTaps>, 4> decimation {};
     std::array<Channel, maxChannels> channels;
 };
 

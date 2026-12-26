@@ -7,7 +7,10 @@
 namespace endstage
 {
 
-/** A value that ramps linearly to each new target, so knob moves never click. */
+/** A value that ramps linearly to each new target, so knob moves never click.
+
+    Mostly used as a gain, but skip() works for any setting that needs smoothing.
+*/
 class SmoothedGain
 {
 public:
@@ -25,6 +28,10 @@ public:
     }
 
     float value() const noexcept { return current; }
+    bool isMoving() const noexcept { return remaining > 0; }
+
+    /** True when settled on exactly this value. */
+    bool restsAt (float v) const noexcept { return remaining == 0 && std::equal_to<> {} (current, v); }
 
     /** Moves along the ramp and returns the new value. */
     float skip (int numSamples) noexcept
