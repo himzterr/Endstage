@@ -1,24 +1,53 @@
 // Masters raw 32-bit float stereo audio from stdin to stdout, for listening tests and comparisons.
-// Example: ffmpeg -i song.wav -f f32le -ac 2 -ar 48000 - | endstage_render 48000 6 0.5 -1 > out.f32
+// Example: ffmpeg -i song.wav -f f32le -ac 2 -ar 48000 - | endstage_render 48000 loudness=6 warmth=0.3 tube=1 > out.f32
 
 #include <endstage/MasteringChain.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string>
 
 int main (int argc, char** argv)
 {
-    if (argc != 5)
+    if (argc < 2)
     {
-        std::fprintf (stderr, "usage: endstage_render <sample rate> <loudness dB> <soft clip 0-1> <ceiling dB>\n");
+        std::fprintf (stderr, "usage: endstage_render <sample rate> [name=value ...]\n"
+                              "names: input lowcut tone low mid midfreq high glue gluemix warmth tube width monobass softclip loudness ceiling\n"
+                              "amounts run from 0 to 1 (width to 2); the rest are dB or Hz\n");
         return 1;
     }
 
     const auto sampleRate = std::atof (argv[1]);
     endstage::Settings settings;
-    settings.loudnessDb = static_cast<float> (std::atof (argv[2]));
-    settings.softClip = static_cast<float> (std::atof (argv[3]));
-    settings.ceilingDb = static_cast<float> (std::atof (argv[4]));
+    float tube = 0.0f;
+
+    const std::map<std::string, float*> names {
+        { "input", &settings.inputDb },        { "lowcut", &settings.eq.lowCutHz },    { "tone", &settings.eq.toneDb },
+        { "low", &settings.eq.lowDb },         { "mid", &settings.eq.midDb },          { "midfreq", &settings.eq.midHz },
+        { "high", &settings.eq.highDb },       { "glue", &settings.glue.amount },      { "gluemix", &settings.glue.mix },
+        { "warmth", &settings.warmth.amount }, { "tube", &tube },                      { "width", &settings.width.width },
+        { "monobass", &settings.width.monoBassHz }, { "softclip", &settings.softClip }, { "loudness", &settings.loudnessDb },
+        { "ceiling", &settings.ceilingDb }
+    };
+
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::string argument (argv[i]);
+        const auto split = argument.find ('=');
+        const auto found = names.find (argument.substr (0, split));
+
+        if (split == std::string::npos || found == names.end())
+        {
+            std::fprintf (stderr, "unknown setting: %s\n", argv[i]);
+            return 1;
+        }
+
+        *found->second = static_cast<float> (std::atof (argument.c_str() + split + 1));
+    }
+
+    if (tube > 0.5f)
+        settings.warmth.type = endstage::Warmth::Type::tube;
 
     endstage::MasteringChain chain;
     chain.prepare (sampleRate, settings);
