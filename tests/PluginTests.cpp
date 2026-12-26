@@ -1,7 +1,7 @@
 // Exercises the real plugin class without a DAW.
 // Usage: endstage_plugin_tests <assistant | basics> [path.png]   (the path saves a picture of the editor)
 
-#include "../plugin/PluginProcessor.h"
+#include "../plugin/PluginEditor.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <cstdio>
@@ -256,6 +256,7 @@ int main (int argc, char** argv)
 
     // Loud material, so the picture of the editor shows live meters.
     setValue (restored, ParamID::loudness, 8.0f);
+    restored.setRateAndBufferSizeDetails (48000.0, 512); // a DAW does this before preparing
     restored.prepareToPlay (48000.0, 512);
     juce::Random random (1);
     for (int block = 0; block < 400; ++block)
@@ -270,8 +271,11 @@ int main (int argc, char** argv)
     check (restored.getMeters().integrated.load() > -20.0f && restored.getMeters().truePeak.load() <= -2.0f,
            "meters read the output, which stays under the ceiling");
 
+    restored.assistant.chooseTemplate (5);
     const std::unique_ptr<juce::AudioProcessorEditor> editor (restored.createEditor());
     check (editor != nullptr && editor->getWidth() > 0, "editor opens");
+    playUntil (restored, [n = 0]() mutable { return ++n == 200; });
+    check (restored.output.wanted.load(), "the spectrum is fed only while the window is open");
 
     if (argc > 2)
     {
@@ -280,6 +284,32 @@ int main (int argc, char** argv)
         juce::FileOutputStream stream (file);
         juce::PNGImageFormat().writeImageToStream (
             editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), stream);
+    }
+
+    // What the open window costs: the spectrum (15 times a second) is by far its biggest job.
+    {
+        const auto area = editor->getLocalBounds().withTrimmedTop (330).withTrimmedRight (310);
+        const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+        juce::Image canvas (juce::Image::ARGB, 2 * area.getWidth(), 2 * area.getHeight(), true);
+        double working = 0.0, drawing = 0.0;
+        for (int i = 0; i < 30; ++i)
+        {
+            processConstant (restored);
+            const auto start = now();
+            static_cast<EndstageEditor*> (editor.get())->timerCallback();
+            static_cast<EndstageEditor*> (editor.get())->timerCallback();
+            const auto middle = now();
+            {
+                juce::Graphics g (canvas);
+                g.addTransform (juce::AffineTransform::translation (-area.getPosition().toFloat()).scaled (2.0f));
+                g.reduceClipRegion (area);
+                editor->paint (g);
+            }
+            working += (middle - start) / 30.0;
+            drawing += (now() - middle) / 30.0;
+        }
+        std::printf ("      window, per spectrum frame: %.2f ms working, %.2f ms drawing: %.1f%% of one core\n", working, drawing, (working + drawing) * 1.5);
+        check (working + drawing < 20.0, "the open window keeps up easily");
     }
 
     std::printf ("%d failure(s)\n", failures);
