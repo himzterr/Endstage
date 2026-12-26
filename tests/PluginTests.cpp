@@ -1,8 +1,9 @@
 // Exercises the real plugin class without a DAW.
-// Usage: endstage_plugin_tests [path.png]   (the path saves a picture of the editor)
+// Usage: endstage_plugin_tests <assistant | basics> [path.png]   (the path saves a picture of the editor)
 
 #include "../plugin/PluginProcessor.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <cstdio>
 
 namespace
@@ -31,11 +32,132 @@ float processConstant (EndstageProcessor& p)
     p.processBlock (buffer, midi);
     return buffer.getSample (1, 4095);
 }
+float valueOf (EndstageProcessor& p, const char* id) { return p.state.getRawParameterValue (id)->load(); }
+
+bool isNear (float a, float b, float tolerance) { return std::abs (a - b) <= tolerance; }
+
+/** Plays pulsing noise, letting timers run, until `done` or the time limit. */
+template <typename Done>
+bool playUntil (EndstageProcessor& p, Done&& done, bool silent = false)
+{
+    juce::Random random (5);
+    float previous[2] {};
+    const auto start = juce::Time::getMillisecondCounter();
+    for (int block = 0; juce::Time::getMillisecondCounter() - start < 8000; ++block)
+    {
+        juce::AudioBuffer<float> buffer (2, 4096);
+        for (int i = 0; i < 4096; ++i)
+        {
+            const auto t = static_cast<float> ((block * 4096 + i) % 24000) / 24000.0f;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                previous[ch] = 0.9f * previous[ch] + 0.1f * (random.nextFloat() - 0.5f);
+                buffer.setSample (ch, i, silent ? 0.0f : previous[ch] * (0.4f + std::exp (-6.0f * t)));
+            }
+        }
+        juce::MidiBuffer midi;
+        p.processBlock (buffer, midi);
+        CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.002, false); // lets JUCE timers fire
+        if (done())
+            return true;
+        if (silent && block > 100)
+            return false;
+    }
+    return false;
+}
+
+void testAssistant()
+{
+    EndstageProcessor p;
+    p.prepareToPlay (48000.0, 4096);
+    auto& assistant = p.assistant;
+
+    check (assistant.currentTemplate() == 0 && assistant.currentTarget() == 0 && ! assistant.canUndo(), "starts at Neutral and Streaming");
+
+    size_t house = 0;
+    while (juce::String (endstage::templates[house].name) != "House")
+        ++house;
+    setValue (p, ParamID::warmth, 77.0f);
+    assistant.chooseTemplate (house);
+    check (isNear (valueOf (p, ParamID::glue), 100.0f * endstage::templates[house].glue, 0.1f)
+               && isNear (valueOf (p, ParamID::loudness), endstage::templates[house].loudnessDb, 0.1f) && assistant.currentTemplate() == house,
+           "a template sets its starting point");
+    assistant.undo();
+    check (isNear (valueOf (p, ParamID::warmth), 77.0f, 0.1f) && assistant.currentTemplate() == 0, "undo brings back the user's own settings");
+    assistant.undo();
+    check (assistant.currentTemplate() == house, "pressing undo again redoes");
+
+    assistant.toggleListening();
+    check (! playUntil (p, [&] { return ! assistant.isListening(); }, true), "silence is not analysed");
+    check (playUntil (p, [&] { return ! assistant.isBusy(); }), "Analyse finishes");
+    std::printf ("      %s\n", assistant.message().toRawUTF8());
+    std::printf ("      input %.1f, low %.1f, mid %.1f at %.0f Hz, high %.1f, loudness %.1f dB\n", static_cast<double> (valueOf (p, ParamID::input)),
+                 static_cast<double> (valueOf (p, ParamID::low)), static_cast<double> (valueOf (p, ParamID::mid)),
+                 static_cast<double> (valueOf (p, ParamID::midFreq)), static_cast<double> (valueOf (p, ParamID::high)), static_cast<double> (valueOf (p, ParamID::loudness)));
+
+    const auto playedLoudness = [&]
+    {
+        p.requestMeterReset();
+        int blocks = 0;
+        playUntil (p, [&] { return ++blocks == 120; });
+        return p.getMeters().integrated.load();
+    };
+    check (isNear (playedLoudness(), -14.0f, 0.5f), "playback then really measures -14 LUFS");
+
+    const auto low = valueOf (p, ParamID::low);
+    assistant.chooseTarget (2);
+    assistant.chooseTarget (1); // changing your mind while it works must end on the last choice
+    assistant.chooseTarget (2);
+    check (playUntil (p, [&] { return ! assistant.isBusy(); }) && isNear (valueOf (p, ParamID::ceiling), -2.0f, 0.05f)
+               && juce::exactlyEqual (low, valueOf (p, ParamID::low)),
+           "a new target adjusts loudness and ceiling, and leaves the EQ alone");
+    check (isNear (playedLoudness(), -9.0f, 0.5f), "playback then really measures -9 LUFS");
+
+    const auto file = juce::File::createTempFile (".endstage");
+    setValue (p, ParamID::tone, 1.5f);
+    check (assistant.savePreset (file), "a preset can be saved");
+    setValue (p, ParamID::tone, -3.0f);
+    setValue (p, ParamID::bypass, 1.0f);
+    assistant.chooseTarget (0);
+    playUntil (p, [&] { return ! assistant.isBusy(); });
+    check (assistant.loadPreset (file) && isNear (valueOf (p, ParamID::tone), 1.5f, 0.05f) && assistant.currentTarget() == 2
+               && valueOf (p, ParamID::bypass) > 0.5f,
+           "loading a preset restores settings and target, and leaves Bypass alone");
+    file.replaceWithText ("not a preset");
+    check (! assistant.loadPreset (file) && isNear (valueOf (p, ParamID::tone), 1.5f, 0.05f), "a damaged preset is ignored");
+    file.deleteFile();
+
+    // Project reload keeps the choices, and never the volume match.
+    p.matchVolume = true;
+    juce::MemoryBlock saved;
+    p.getStateInformation (saved);
+    EndstageProcessor reopened;
+    reopened.setStateInformation (saved.getData(), static_cast<int> (saved.getSize()));
+    check (reopened.assistant.currentTemplate() == house && reopened.assistant.currentTarget() == 2 && ! reopened.matchVolume.load(),
+           "genre and target survive save and reload; volume match does not");
+
+    // Closing the plugin at the worst moments must be safe.
+    auto doomed = std::make_unique<EndstageProcessor>();
+    doomed->prepareToPlay (48000.0, 4096);
+    doomed->assistant.toggleListening();
+    playUntil (*doomed, [&] { return ! doomed->assistant.isListening(); });
+    check (doomed->assistant.isBusy(), "analysis is running in the background");
+    doomed.reset();
+    check (true, "closing during analysis is safe");
+}
 } // namespace
 
 int main (int argc, char** argv)
 {
     const juce::ScopedJuceInitialiser_GUI juceRuntime;
+
+    if (argc > 1 && juce::String (argv[1]) == "assistant")
+    {
+        testAssistant();
+        std::printf ("%d failure(s)\n", failures);
+        return failures == 0 ? 0 : 1;
+    }
+
 
     EndstageProcessor original;
     original.prepareToPlay (48000.0, 4096);
@@ -151,9 +273,9 @@ int main (int argc, char** argv)
     const std::unique_ptr<juce::AudioProcessorEditor> editor (restored.createEditor());
     check (editor != nullptr && editor->getWidth() > 0, "editor opens");
 
-    if (argc > 1)
+    if (argc > 2)
     {
-        const auto file = juce::File::getCurrentWorkingDirectory().getChildFile (argv[1]);
+        const auto file = juce::File::getCurrentWorkingDirectory().getChildFile (argv[2]);
         file.deleteFile();
         juce::FileOutputStream stream (file);
         juce::PNGImageFormat().writeImageToStream (

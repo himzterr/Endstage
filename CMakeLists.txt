@@ -46,6 +46,7 @@ juce_add_plugin(Endstage
     COPY_PLUGIN_AFTER_BUILD ${ENDSTAGE_INSTALL_AFTER_BUILD})
 
 target_sources(Endstage PRIVATE
+    plugin/Assistant.cpp
     plugin/PluginProcessor.cpp
     plugin/PluginEditor.cpp)
 
@@ -80,4 +81,6 @@ endforeach()
 
 add_executable(endstage_plugin_tests tests/PluginTests.cpp)
 target_link_libraries(endstage_plugin_tests PRIVATE Endstage endstage_dsp juce::juce_audio_utils)
-add_test(NAME plugin COMMAND endstage_plugin_tests)
+foreach(group assistant basics)
+    add_test(NAME plugin_${group} COMMAND endstage_plugin_tests ${group})
+endforeach()

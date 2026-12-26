@@ -89,6 +89,7 @@ EndstageProcessor::EndstageProcessor()
                           .withInput ("Input", juce::AudioChannelSet::stereo())
                           .withOutput ("Output", juce::AudioChannelSet::stereo())),
       state (*this, nullptr, "Endstage", createParameters()),
+      assistant (state, [this] { return currentSettings(); }),
       values (state),
       bypassParam (dynamic_cast<juce::AudioParameterBool*> (state.getParameter (ParamID::bypass)))
 {
@@ -130,13 +131,15 @@ endstage::Settings EndstageProcessor::currentSettings() const noexcept
              .softClip = percent (values.softClip),
              .loudnessDb = get (values.loudness),
              .ceilingDb = get (values.ceiling),
-             .bypassed = bypassParam->get() };
+             .bypassed = bypassParam->get(),
+             .matchVolume = matchVolume.load (std::memory_order_relaxed) && ! isNonRealtime() };
 }
 
 void EndstageProcessor::prepareToPlay (double sampleRate, int)
 {
     chain.prepare (sampleRate, currentSettings());
     setLatencySamples (chain.latency());
+    assistant.prepare (sampleRate);
 }
 
 void EndstageProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -146,7 +149,9 @@ void EndstageProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     if (meterResetRequested.exchange (false))
         chain.resetMeter();
 
+    assistant.capture (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
     chain.process (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), buffer.getNumSamples(), currentSettings());
+    output.write (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
 
     const auto& r = chain.loudnessReadings();
     meters.momentary.store (r.momentary, std::memory_order_relaxed);
