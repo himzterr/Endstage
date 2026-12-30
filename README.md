@@ -41,14 +41,15 @@ In the order the audio passes through:
 - **Limiter:** stereo-linked, look-ahead, true-peak, with automatic release
 - **Ceiling:** the highest true peak allowed out
 - **Meters:** integrated, short-term and momentary LUFS (ITU-R BS.1770), maximum true peak, and how much Glue and the limiter are reducing
-- **Spectrum:** your master against the typical tone of the chosen genre
+- **Landscape:** the front ridge is your master's spectrum, and the dotted line is the typical tone of the chosen genre. The ridges behind it are the sound two, four, six and eight seconds ago. Drag the three points on the ridge to change Low, Mid and High.
+- **Sun:** the integrated loudness. It sits on the line marked Target when the two match, above it when louder and below it when quieter.
 - **Presets:** saved in `~/Library/Application Support/Endstage/Presets`
 
 EQ, Glue, Warmth and Width each have an on/off switch. At neutral settings, audio below the ceiling passes through bit for bit.
 
 ## Efficiency
 
-The goal is under 2% of one Apple M1 Pro core at 48 kHz, and under 10 ms of latency. Measured so far on an M1 Pro, sound engine only, with everything on: about 1.1% and 4.1 ms. The open window adds roughly 2% while music plays, and nothing once closed. Run `build/endstage_benchmark` to measure your own machine.
+The goal is under 2% of one Apple M1 Pro core at 48 kHz, and under 10 ms of latency. Measured so far on an M1 Pro, sound engine only, with everything on: about 1.1% and 4.1 ms. The open window costs extra while music plays, and nothing once closed; the current landscape design has not been measured on that machine yet. Run `build/endstage_benchmark` to measure your own machine.
 
 ## Build (macOS)
 
@@ -73,6 +74,6 @@ In Live, turn on **Settings > Plug-Ins > Use VST3 Plug-In System Folders**, then
 
 ## Licence
 
-[GNU AGPLv3](LICENSE). Endstage uses [JUCE](https://juce.com), which is available under the AGPLv3 or a commercial licence.
+[GNU AGPLv3](LICENSE). Endstage uses [JUCE](https://juce.com), which is available under the AGPLv3 or a commercial licence. The interface is set in [Instrument Sans](https://github.com/Instrument/instrument-sans), under the [SIL Open Font License](plugin/fonts/OFL.txt).
 
 VST is a registered trademark of Steinberg Media Technologies GmbH.

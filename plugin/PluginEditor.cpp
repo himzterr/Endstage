@@ -2,15 +2,38 @@
 
 namespace
 {
-constexpr float reductionRange = 12.0f; // dB shown by the reduction bars
 constexpr double lowestHz = 30.0, highestHz = 18000.0;
-constexpr double spectrumTop = 14.0, spectrumRange = 42.0; // dB
+
+// The landscape. The far ridges start higher up; the front one is the live spectrum.
+constexpr int sceneBottom = 360;
+constexpr std::array farTops { 158.0f, 173.0f, 188.0f, 203.0f };
+constexpr float frontTop = 212.0f, lowestGround = 350.0f;
+constexpr double topLevel = 12.0, pixelsPerDecibel = 5.5, restingLevel = -8.0;
+const juce::Rectangle<int> ridgeBounds { 0, 158, 960, sceneBottom - 158 };
+
+// The sun is the integrated loudness: it sits on the line when the master is on target.
+constexpr float sunX = 790.0f, targetY = 172.0f, sunRadius = 58.0f, sunTravel = 22.0f, sunPixelsPerDecibel = 4.0f;
+const juce::Rectangle<int> sunBounds { 730, 90, 120, 164 };
+
 constexpr auto presetExtension = ".endstage";
 
 double pointFrequency (size_t i, size_t count)
 {
     return lowestHz * std::pow (highestHz / lowestHz, static_cast<double> (i) / static_cast<double> (count - 1));
 }
+
+float xOf (double frequency)
+{
+    return static_cast<float> (ridgeBounds.getWidth() * std::log (frequency / lowestHz) / std::log (highestHz / lowestHz));
+}
+
+float ridgeY (double level, float top)
+{
+    return std::min (lowestGround, top + static_cast<float> (pixelsPerDecibel * std::max (0.0, topLevel - level)));
+}
+
+/** With a proper minus sign, which is as wide as a plus. */
+juce::String reading (const juce::String& s) { return s == "--" ? s : s.replaceCharacter ('-', 0x2212); }
 } // namespace
 
 EndstageEditor::Knob::Knob (juce::AudioProcessorValueTreeState& state, const char* parameterID, const char* name,
@@ -23,7 +46,8 @@ EndstageEditor::Knob::Knob (juce::AudioProcessorValueTreeState& state, const cha
     const auto* parameter = state.getParameter (parameterID);
 
     label.setJustificationType (juce::Justification::centred);
-    label.setFont (juce::FontOptions { size == Size::big ? 15.0f : 13.0f });
+    label.setFont (size == Size::big ? Look::font (15.0f, Look::Weight::semibold) : Look::font (13.0f));
+    label.setBorderSize ({});
     label.setColour (juce::Label::textColourId, size == Size::big ? Look::text : Look::quietText);
     label.setInterceptsMouseClicks (false, false);
 
@@ -36,6 +60,77 @@ EndstageEditor::Knob::Knob (juce::AudioProcessorValueTreeState& state, const cha
 
     if (fromMiddle)
         slider.getProperties().set (Look::origin, 0.5);
+}
+
+EndstageEditor::Handle::Handle (juce::AudioProcessorValueTreeState& state, const char* gainID, const char* frequencyID, double fixedFrequency, const char* tip)
+    : gain (*state.getParameter (gainID)),
+      pitch (frequencyID != nullptr ? state.getParameter (frequencyID) : nullptr),
+      gainAttachment (gain, [this] (float v) { decibels = v; }),
+      hertz (fixedFrequency)
+{
+    gainAttachment.sendInitialUpdate();
+    if (pitch != nullptr)
+    {
+        pitchAttachment = std::make_unique<juce::ParameterAttachment> (*pitch, [this] (float v)
+        {
+            hertz = v;
+            if (onMove != nullptr)
+                onMove();
+        });
+        pitchAttachment->sendInitialUpdate();
+    }
+
+    setTooltip (tip);
+    setSize (28, 28);
+    setMouseCursor (pitch != nullptr ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::UpDownResizeCursor);
+    setAccessible (false); // the knobs below do the same job, with names and keyboard control
+}
+
+void EndstageEditor::Handle::paint (juce::Graphics& g)
+{
+    const auto circle = getLocalBounds().toFloat().reduced (isMouseOverOrDragging() ? 4.0f : 5.5f);
+    g.setColour (Look::ground);
+    g.fillEllipse (circle);
+    g.setColour (Look::accent);
+    g.drawEllipse (circle, 3.0f);
+}
+
+void EndstageEditor::Handle::mouseDown (const juce::MouseEvent&)
+{
+    startDecibels = decibels;
+    startHertz = hertz;
+    gainAttachment.beginGesture();
+    if (pitchAttachment != nullptr)
+        pitchAttachment->beginGesture();
+}
+
+void EndstageEditor::Handle::mouseDrag (const juce::MouseEvent& e)
+{
+    if (! e.mouseWasDraggedSinceMouseDown())
+        return;
+
+    const auto& gains = gain.getNormalisableRange();
+    gainAttachment.setValueAsPartOfGesture (gains.snapToLegalValue (startDecibels - 0.08f * static_cast<float> (e.getDistanceFromDragStartY())));
+
+    if (pitch != nullptr)
+    {
+        const auto octaves = e.getDistanceFromDragStartX() * std::log2 (highestHz / lowestHz) / ridgeBounds.getWidth();
+        pitchAttachment->setValueAsPartOfGesture (pitch->getNormalisableRange().snapToLegalValue (static_cast<float> (startHertz * std::exp2 (octaves))));
+    }
+}
+
+void EndstageEditor::Handle::mouseUp (const juce::MouseEvent&)
+{
+    gainAttachment.endGesture();
+    if (pitchAttachment != nullptr)
+        pitchAttachment->endGesture();
+}
+
+void EndstageEditor::Handle::mouseDoubleClick (const juce::MouseEvent&)
+{
+    gainAttachment.setValueAsPartOfGesture (gain.convertFrom0to1 (gain.getDefaultValue()));
+    if (pitch != nullptr)
+        pitchAttachment->setValueAsPartOfGesture (pitch->convertFrom0to1 (pitch->getDefaultValue()));
 }
 
 EndstageEditor::EndstageEditor (EndstageProcessor& p)
@@ -58,6 +153,9 @@ EndstageEditor::EndstageEditor (EndstageProcessor& p)
       monoBass (p.state, ParamID::monoBass, "Mono Bass", "Keeps everything below this frequency in the centre.", Size::small, false),
       softClip (p.state, ParamID::softClip, "Soft Clip", "Rounds off short peaks so the limiter works less.", Size::small, false),
       ceiling (p.state, ParamID::ceiling, "Ceiling", "The highest peak allowed out.", Size::small, false),
+      lowHandle (p.state, ParamID::low, nullptr, 62.0, "Low: drag up or down. Double-click to reset."),
+      midHandle (p.state, ParamID::mid, ParamID::midFreq, 1000.0, "Mid: drag up or down for level, sideways for frequency. Double-click to reset."),
+      highHandle (p.state, ParamID::high, nullptr, 9000.0, "High: drag up or down. Double-click to reset."),
       readings { { { "Integrated", p.getMeters().integrated },
                    { "Short-term", p.getMeters().shortTerm },
                    { "Momentary", p.getMeters().momentary },
@@ -80,6 +178,7 @@ EndstageEditor::EndstageEditor (EndstageProcessor& p)
     target.onChange = [this] { assistant.chooseTarget (static_cast<size_t> (target.getSelectedItemIndex())); };
 
     customLufs.setSliderStyle (juce::Slider::LinearBar);
+    customLufs.getProperties().set (Look::pill, true);
     customLufs.setRange (-24.0, -6.0, 0.5);
     customLufs.setTextValueSuffix (" LUFS");
     customLufs.setTitle ("Custom loudness");
@@ -89,7 +188,7 @@ EndstageEditor::EndstageEditor (EndstageProcessor& p)
     analyse.setTooltip ("Listens to 10 seconds, then suggests EQ and loudness. You can change or undo everything it does.");
     analyse.onClick = [this] { assistant.toggleListening(); };
     analyse.setColour (juce::TextButton::buttonColourId, Look::accent);
-    analyse.setColour (juce::TextButton::textColourOffId, Look::background);
+    analyse.setColour (juce::TextButton::textColourOffId, Look::ground);
     presets.onClick = [this] { showPresets(); };
     undo.setTooltip ("Goes back to the settings before the last genre, target, preset or Analyse. Press again to redo.");
     undo.onClick = [this] { assistant.undo(); };
@@ -104,23 +203,30 @@ EndstageEditor::EndstageEditor (EndstageProcessor& p)
     warmthType.addItemList ({ "Tape", "Tube" }, 1); // must be filled before it is attached
     warmthTypeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (p.state, ParamID::warmthType, warmthType);
     warmthType.setTitle ("Warmth type");
+    warmthType.setColour (juce::ComboBox::backgroundColourId, Look::raised);
     warmthType.setTooltip ("Tape: fuller lows, softer highs. Tube: richer and a little brighter.");
 
     for (auto* c : std::initializer_list<juce::Component*> { &genre, &target, &customLufs, &analyse, &presets, &undo, &match, &bypass, &resetMeters })
         addAndMakeVisible (c);
 
-    setUpSection (inputSection, "Input", nullptr, { &input.slider });
-    setUpSection (eqSection, "EQ", ParamID::eqOn, { &tone.label, &tone.slider, &low.label, &low.slider, &mid.label, &mid.slider, &high.label,
-                                                    &high.slider, &lowCut.label, &lowCut.slider, &midFreq.label, &midFreq.slider });
-    setUpSection (glueSection, "Glue", ParamID::glueOn, { &glue.slider, &glueMix.label, &glueMix.slider });
-    setUpSection (warmthSection, "Warmth", ParamID::warmthOn, { &warmth.slider, &warmthType });
-    setUpSection (widthSection, "Width", ParamID::widthOn, { &width.slider, &monoBass.label, &monoBass.slider });
-    setUpSection (loudnessSection, "Loudness", nullptr, { &loudness.slider, &softClip.label, &softClip.slider, &ceiling.label, &ceiling.slider });
+    setUpSection (inputSection, "Input", nullptr, { &input.label, &input.slider });
+    setUpSection (eqSection, "EQ", ParamID::eqOn, { &tone.label, &tone.slider, &low.label, &low.slider, &mid.label, &mid.slider, &high.label, &high.slider,
+                                                    &lowCut.label, &lowCut.slider, &midFreq.label, &midFreq.slider, &lowHandle, &midHandle, &highHandle });
+    setUpSection (glueSection, "Glue", ParamID::glueOn, { &glue.label, &glue.slider, &glueMix.label, &glueMix.slider });
+    setUpSection (warmthSection, "Warmth", ParamID::warmthOn, { &warmth.label, &warmth.slider, &warmthType });
+    setUpSection (widthSection, "Width", ParamID::widthOn, { &width.label, &width.slider, &monoBass.label, &monoBass.slider });
+    setUpSection (loudnessSection, "Loudness", nullptr, { &loudness.label, &loudness.slider, &softClip.label, &softClip.slider, &ceiling.label, &ceiling.slider });
+    eqSection.power.setButtonText ("EQ"); // the only switch that covers several knobs
+
+    for (auto& levels : history)
+        levels.fill (restingLevel);
+    midHandle.onMove = [this] { placeHandles(); };
 
     setLookAndFeel (&look); // after adding everything, so that every control picks it up
     setOpaque (true);
     setSize (960, 600);
     showChoices();
+    placeHandles();
     timerCallback();
     p.output.wanted = true;
     startTimerHz (30); // stops with the editor, so a closed window costs nothing
@@ -132,9 +238,8 @@ EndstageEditor::~EndstageEditor()
     setLookAndFeel (nullptr);
 }
 
-void EndstageEditor::setUpSection (Section& s, const char* title, const char* powerID, std::initializer_list<juce::Component*> contents)
+void EndstageEditor::setUpSection (Section& s, const char* name, const char* powerID, std::initializer_list<juce::Component*> contents)
 {
-    s.title = title;
     s.contents = contents;
     for (auto* c : contents)
         addAndMakeVisible (c);
@@ -142,8 +247,8 @@ void EndstageEditor::setUpSection (Section& s, const char* title, const char* po
     if (powerID == nullptr)
         return;
 
-    s.power.setTitle (s.title + " on");
-    s.power.setTooltip ("Turns " + s.title + " on or off.");
+    s.power.setTitle (juce::String (name) + " on");
+    s.power.setTooltip ("Turns " + juce::String (name) + " on or off.");
     addAndMakeVisible (s.power);
     s.power.onStateChange = [&s]
     {
@@ -209,6 +314,23 @@ void EndstageEditor::showChoices()
     if (const auto now = juce::String (assistant.currentTemplate()) + "/" + juce::String (assistant.targetLufs()); now != shownChoice)
     {
         shownChoice = now;
+
+        Levels aim {};
+        double average = 0.0;
+        for (size_t i = 0; i < numPoints; ++i)
+            average += (aim[i] = endstage::toneTarget (endstage::templates[assistant.currentTemplate()], pointFrequency (i, numPoints))) / numPoints;
+        for (auto& level : aim)
+            level -= average;
+
+        juce::Path line;
+        for (size_t i = 0; i < numPoints; ++i)
+        {
+            const juce::Point point (xOf (pointFrequency (i, numPoints)), ridgeY (aim[i], frontTop));
+            i == 0 ? line.startNewSubPath (point) : line.lineTo (point);
+        }
+        aimDots.clear();
+        const float pattern[] { 0.1f, 7.0f };
+        juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createDashedStroke (aimDots, line, pattern, 2);
         repaint();
     }
 
@@ -248,6 +370,7 @@ void EndstageEditor::timerCallback()
     show (glueReduction, endstageProcessor.takeGlueReductionDb());
     show (limiting, -endstage::gainToDecibels (endstageProcessor.takeLimiterGain()));
     showChoices();
+    updateSun();
 
     if (++frame % 2 == 0) // 15 frames a second is smooth enough for the spectrum, at half the work
         updateSpectrum();
@@ -290,105 +413,172 @@ void EndstageEditor::updateSpectrum()
         pointPower[i] += 0.2 * (totalBelow (f * edge) - totalBelow (f / edge) - pointPower[i]);
     }
 
-    repaint (spectrumBounds);
-}
-
-float EndstageEditor::spectrumX (double frequency) const
-{
-    const auto part = std::log (frequency / lowestHz) / std::log (highestHz / lowestHz);
-    return static_cast<float> (spectrumBounds.getX() + part * spectrumBounds.getWidth());
-}
-
-/** A curve through levels given in dB around their own average. */
-juce::Path EndstageEditor::spectrumPath (const std::array<double, numPoints>& levels) const
-{
-    juce::Path path;
+    Levels levels {};
+    double average = 0.0, highest = -200.0;
     for (size_t i = 0; i < numPoints; ++i)
     {
-        const auto part = juce::jlimit (0.0, 1.05, (spectrumTop - levels[i]) / spectrumRange);
-        const juce::Point point (spectrumX (pointFrequency (i, numPoints)), static_cast<float> (spectrumBounds.getY() + part * spectrumBounds.getHeight()));
+        levels[i] = 10.0 * std::log10 (pointPower[i] + 1.0e-20);
+        average += levels[i] / numPoints;
+        highest = std::max (highest, levels[i]);
+    }
+
+    const auto audible = highest > -70.0;
+    quietFrames = audible ? 0 : quietFrames + 1;
+    if (quietFrames > 2 * history.size())
+        return; // every ridge already lies flat
+
+    // Lift or lower the music to the same average as the target: only the shape matters.
+    // In silence the ridges sink, and they rise again when the music does.
+    presence += 0.2 * ((audible ? 1.0 : 0.0) - presence);
+    for (auto& level : levels)
+        level = restingLevel + presence * (juce::jlimit (restingLevel - 6.0, topLevel, level - average) - restingLevel);
+
+    newest = (newest + 1) % history.size();
+    history[newest] = levels;
+    placeHandles();
+    repaint (ridgeBounds);
+}
+
+/** Moves the sun towards where the loudness puts it, and in front of any ridge that would hide the reading. */
+void EndstageEditor::updateSun()
+{
+    const auto integrated = readings[0].source.load (std::memory_order_relaxed);
+    const auto wanted = integrated <= endstage::LoudnessMeter::silence
+                            ? sunTravel
+                            : juce::jlimit (-sunTravel, sunTravel, sunPixelsPerDecibel * (assistant.targetLufs() - integrated));
+
+    auto highestGround = lowestGround;
+    const auto lookAt = [&] (const Levels& levels, float top)
+    {
+        for (size_t i = 0; i < numPoints; ++i)
+            if (std::abs (xOf (pointFrequency (i, numPoints)) - sunX) < 50.0f)
+                highestGround = std::min (highestGround, ridgeY (levels[i], top));
+    };
+    for (size_t r = 0; r < farTops.size(); ++r)
+        lookAt (levelsAgo ((farTops.size() - r) * framesPerRidge), farTops[r]);
+    lookAt (levelsAgo (0), frontTop);
+
+    const auto front = highestGround < targetY + wanted + 32.0f ? 1.0f : 0.0f;
+    if (std::abs (wanted - sunOffset) < 0.05f && std::abs (front - sunInFront) < 0.01f)
+        return;
+
+    sunOffset += 0.12f * (wanted - sunOffset);
+    sunInFront += 0.12f * (front - sunInFront);
+    repaint (sunBounds);
+}
+
+void EndstageEditor::placeHandles()
+{
+    const auto& levels = levelsAgo (0);
+    for (auto* h : { &lowHandle, &midHandle, &highHandle })
+    {
+        const auto x = xOf (h->frequency());
+        const auto position = juce::jlimit (0.0, numPoints - 1.001, static_cast<double> (x) / ridgeBounds.getWidth() * (numPoints - 1));
+        const auto i = static_cast<size_t> (position);
+        const auto level = levels[i] + (position - static_cast<double> (i)) * (levels[i + 1] - levels[i]);
+        h->setCentrePosition (juce::roundToInt (x), juce::roundToInt (ridgeY (level, frontTop)));
+    }
+}
+
+/** The crest of a ridge, whose highest possible point is at `top`. */
+juce::Path EndstageEditor::ridge (const Levels& levels, float top) const
+{
+    juce::Path path;
+    path.preallocateSpace (3 * static_cast<int> (numPoints) + 12);
+    for (size_t i = 0; i < numPoints; ++i)
+    {
+        const juce::Point point (xOf (pointFrequency (i, numPoints)), ridgeY (levels[i], top));
         i == 0 ? path.startNewSubPath (point) : path.lineTo (point);
     }
     return path;
 }
 
-/** Draws the parts of the spectrum display that never move, once. */
-void EndstageEditor::renderBackdrop (float scale)
+/** The sky never changes, so it is drawn once. */
+void EndstageEditor::renderSky (float scale)
 {
-    backdropScale = scale;
-    backdropTemplate = assistant.currentTemplate();
-    backdrop = juce::Image (juce::Image::RGB, juce::roundToInt (scale * static_cast<float> (spectrumBounds.getWidth())),
-                            juce::roundToInt (scale * static_cast<float> (spectrumBounds.getHeight())), false);
-    juce::Graphics g (backdrop);
-    g.addTransform (juce::AffineTransform::translation (-spectrumBounds.getPosition().toFloat()).scaled (scale));
-
-    g.fillAll (Look::background);
-    g.setColour (Look::panel);
-    g.fillRoundedRectangle (spectrumBounds.toFloat(), 6.0f);
-
-    g.setFont (juce::FontOptions { 12.0f });
-    for (const auto& [frequency, name] : { std::pair { 100.0, "100" }, { 1000.0, "1k" }, { 10000.0, "10k" } })
-    {
-        const auto x = spectrumX (frequency);
-        g.setColour (Look::track.withAlpha (0.6f));
-        g.drawVerticalLine (juce::roundToInt (x), static_cast<float> (spectrumBounds.getY()), static_cast<float> (spectrumBounds.getBottom()));
-        g.setColour (Look::quietText);
-        g.drawText (name, juce::Rectangle<float> (x + 5.0f, static_cast<float> (spectrumBounds.getBottom()) - 20.0f, 40.0f, 16.0f), juce::Justification::centredLeft);
-    }
-
-    std::array<double, numPoints> aim {};
-    double average = 0.0;
-    for (size_t i = 0; i < numPoints; ++i)
-        average += (aim[i] = endstage::toneTarget (endstage::templates[backdropTemplate], pointFrequency (i, numPoints))) / numPoints;
-    for (auto& level : aim)
-        level -= average;
-
-    juce::Path dashes;
-    const float pattern[] { 5.0f, 5.0f };
-    juce::PathStrokeType (1.4f).createDashedStroke (dashes, spectrumPath (aim), pattern, 2);
-    g.setColour (Look::text.withAlpha (0.65f));
-    g.fillPath (dashes);
-
-    auto key = spectrumBounds.reduced (12, 10).removeFromTop (16);
-    g.setFont (juce::FontOptions { 13.0f });
-    g.setColour (Look::quietText);
-    g.drawText (juce::String ("Solid: your master.  Dashed: typical ") + (backdropTemplate == 0 ? "record" : endstage::templates[backdropTemplate].name) + " tone.",
-                key, juce::Justification::centredRight);
+    skyScale = scale;
+    sky = juce::Image (juce::Image::RGB, juce::roundToInt (scale * static_cast<float> (getWidth())), juce::roundToInt (scale * static_cast<float> (sceneBottom)), false);
+    juce::Graphics g (sky);
+    juce::ColourGradient gradient (Look::skyTop, 0.0f, 0.0f, Look::skyLow, 0.0f, static_cast<float> (sky.getHeight()), false);
+    gradient.addColour (0.55, Look::skyMiddle);
+    g.setGradientFill (gradient);
+    g.fillAll();
 }
 
-void EndstageEditor::paintSpectrum (juce::Graphics& g)
+void EndstageEditor::paintLandscape (juce::Graphics& g)
 {
+    const auto clip = g.getClipBounds();
     const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
-    if (backdrop.isNull() || ! juce::approximatelyEqual (scale, backdropScale) || backdropTemplate != assistant.currentTemplate())
-        renderBackdrop (scale);
+    if (sky.isNull() || ! juce::approximatelyEqual (scale, skyScale))
+        renderSky (scale);
+    g.drawImage (sky, juce::Rectangle<int> (getWidth(), sceneBottom).toFloat());
 
-    g.drawImage (backdrop, spectrumBounds.toFloat());
-
-    double music = 0.0, highest = -200.0;
-    std::array<double, numPoints> levels {};
-    for (size_t i = 0; i < numPoints; ++i)
+    const auto disc = juce::Rectangle<float> (2.0f * sunRadius, 2.0f * sunRadius).withCentre ({ sunX, targetY + sunOffset });
+    const auto sunVisible = clip.intersects (sunBounds);
+    if (sunVisible)
     {
-        levels[i] = 10.0 * std::log10 (pointPower[i] + 1.0e-20);
-        music += levels[i] / numPoints;
-        highest = std::max (highest, levels[i]);
+        g.setColour (Look::sun);
+        g.fillEllipse (disc);
     }
 
-    if (highest < -70.0)
-        return;
+    if (clip.intersects (ridgeBounds))
+    {
+        const auto fill = [&] (juce::Path crest, juce::Colour colour)
+        {
+            crest.lineTo (ridgeBounds.getBottomRight().toFloat());
+            crest.lineTo (ridgeBounds.getBottomLeft().toFloat());
+            crest.closeSubPath();
+            g.setColour (colour);
+            g.fillPath (crest);
+        };
 
-    // Lift or lower the music to the same average as the target: only the shape matters.
-    for (auto& level : levels)
-        level -= music;
+        for (size_t r = 0; r < farTops.size(); ++r)
+            fill (ridge (levelsAgo ((farTops.size() - r) * framesPerRidge), farTops[r]), Look::haze[r]);
 
-    const auto line = spectrumPath (levels);
-    auto fill = line;
-    fill.lineTo (spectrumBounds.getBottomRight().toFloat());
-    fill.lineTo (spectrumBounds.getBottomLeft().toFloat());
-    fill.closeSubPath();
-    g.setColour (Look::accent.withAlpha (0.16f));
-    g.fillPath (fill);
-    g.setColour (Look::accent);
-    g.strokePath (line, juce::PathStrokeType (1.8f));
+        const auto crest = ridge (levelsAgo (0), frontTop);
+        fill (crest, Look::ground);
+        g.setColour (Look::accent);
+        g.strokePath (crest, juce::PathStrokeType (2.0f));
+        g.setColour (Look::text);
+        g.fillPath (aimDots);
+    }
+
+    if (sunVisible)
+    {
+        if (sunInFront > 0.01f)
+        {
+            g.setColour (Look::sun.withAlpha (sunInFront));
+            g.fillEllipse (disc);
+        }
+
+        const auto middle = disc.getCentre();
+        g.setColour (Look::ground);
+        g.setFont (Look::font (35.0f, Look::Weight::semibold));
+        g.drawText (reading (readings[0].text), juce::Rectangle<float> (110.0f, 44.0f).withCentre (middle.translated (0.0f, -9.0f)), juce::Justification::centred, false);
+        g.setFont (Look::font (13.0f, Look::Weight::semibold));
+        g.drawText ("LUFS so far", juce::Rectangle<float> (100.0f, 18.0f).withCentre (middle.translated (0.0f, 20.0f)), juce::Justification::centred, false);
+    }
+}
+
+void EndstageEditor::paintReadings (juce::Graphics& g)
+{
+    const auto clip = g.getClipBounds();
+    const auto show = [&] (juce::Rectangle<int> area, const char* name, const juce::String& value)
+    {
+        if (! clip.intersects (area))
+            return;
+
+        g.setColour (Look::text);
+        g.setFont (Look::font (13.0f));
+        g.drawText (name, area.removeFromTop (18), juce::Justification::centredLeft, false);
+        g.setFont (Look::font (20.0f, Look::Weight::semibold));
+        g.drawText (value, area, juce::Justification::centredLeft, false);
+    };
+
+    for (size_t i = 1; i < readings.size(); ++i)
+        show (readings[i].bounds, readings[i].name, reading (readings[i].text) + (i == 3 ? " dB" : ""));
+    for (const auto* r : { &glueReduction, &limiting })
+        show (r->bounds, r->name, reading ((r->decibels < 0.05f ? "" : "-") + juce::String (r->decibels, 1)) + " dB");
 }
 
 void EndstageEditor::paint (juce::Graphics& g)
@@ -396,176 +586,89 @@ void EndstageEditor::paint (juce::Graphics& g)
     // Most redraws are of one small area, so skip everything outside it.
     const auto clip = g.getClipBounds();
 
-    if (spectrumBounds.contains (clip))
+    g.setColour (Look::ground);
+    g.fillRect (getLocalBounds().withTop (sceneBottom));
+
+    if (clip.getBottom() > sceneBottom)
     {
-        paintSpectrum (g);
+        g.setFont (Look::font (13.0f));
+        g.setColour (Look::quietText);
+        for (const auto& [frequency, name] : { std::pair { 100.0, "100" }, { 1000.0, "1k" }, { 10000.0, "10k" } })
+            g.drawText (name, juce::Rectangle<float> (40.0f, 16.0f).withCentre ({ xOf (frequency), 369.0f }), juce::Justification::centred, false);
+        g.drawText (juce::String ("Dotted: typical ") + (assistant.currentTemplate() == 0 ? "record" : endstage::templates[assistant.currentTemplate()].name) + " tone",
+                    220, 361, 270, 16, juce::Justification::centred, false);
+    }
+    if (clip.getY() >= sceneBottom)
         return;
-    }
 
-    g.fillAll (Look::background);
+    paintLandscape (g);
+
+    g.setFont (Look::font (13.0f));
     g.setColour (Look::text);
-    g.setFont (juce::FontOptions { 24.0f });
-    g.drawText ("Endstage", 20, 16, 120, 34, juce::Justification::centredLeft);
+    g.drawText ("Target " + reading (juce::String (assistant.targetLufs(), 1)), 856, 152, 90, 18, juce::Justification::centredLeft, false);
+    g.fillRect (856.0f, targetY - 0.75f, 80.0f, 1.5f);
 
-    g.setColour (Look::quietText);
-    g.setFont (juce::FontOptions { 15.0f });
+    if (clip.getY() >= ridgeBounds.getY())
+        return;
+
+    g.setColour (Look::text);
+    g.setFont (Look::font (24.0f, Look::Weight::semibold));
+    g.drawText ("Endstage", 28, 18, 120, 34, juce::Justification::centredLeft, false);
+    g.setFont (Look::font (15.0f));
     g.drawFittedText (message, messageBounds, juce::Justification::centredLeft, 1);
-
-    for (const auto* s : { &inputSection, &eqSection, &glueSection, &warmthSection, &widthSection, &loudnessSection })
-    {
-        if (! clip.intersects (s->bounds))
-            continue;
-
-        g.setColour (Look::panel);
-        g.fillRoundedRectangle (s->bounds.toFloat(), 6.0f);
-        g.setColour (Look::text);
-        g.setFont (juce::FontOptions { 15.0f });
-        g.drawText (s->title, s->bounds.reduced (10, 10).removeFromTop (22), juce::Justification::centredLeft);
-    }
-
-    if (clip.intersects (spectrumBounds))
-        paintSpectrum (g);
-
-    g.setColour (Look::panel);
-    g.fillRoundedRectangle (meterBounds.toFloat(), 6.0f);
-
-    for (size_t i = 0; i < readings.size(); ++i)
-    {
-        const auto& r = readings[i];
-        if (! clip.intersects (r.bounds))
-            continue;
-
-        auto area = r.bounds;
-        g.setColour (Look::quietText);
-        g.setFont (juce::FontOptions { 14.0f });
-
-        if (i == 0) // the number that streaming services use
-        {
-            g.drawText (juce::String (r.name) + ", target " + juce::String (assistant.targetLufs(), 1), area.removeFromTop (18), juce::Justification::centredLeft);
-            g.setColour (Look::text);
-            g.setFont (juce::FontOptions { 46.0f });
-            g.drawText (r.text, area.removeFromLeft (120), juce::Justification::centredLeft);
-            g.setColour (Look::quietText);
-            g.setFont (juce::FontOptions { 14.0f });
-            g.drawText ("LUFS", area.removeFromBottom (24), juce::Justification::topLeft);
-        }
-        else
-        {
-            g.drawText (r.name, area.removeFromLeft (76), juce::Justification::centredLeft);
-            g.setColour (Look::text);
-            g.setFont (juce::FontOptions { 16.0f });
-            g.drawText (r.text + (i == 3 ? " dB" : ""), area, juce::Justification::centredRight);
-        }
-    }
-
-    for (const auto* r : { &glueReduction, &limiting })
-    {
-        if (! clip.intersects (r->bounds))
-            continue;
-
-        auto row = r->bounds;
-        g.setFont (juce::FontOptions { 14.0f });
-        g.setColour (Look::quietText);
-        g.drawText (r->name, row.removeFromLeft (54), juce::Justification::centredLeft);
-        g.drawText ((r->decibels < 0.05f ? "" : "-") + juce::String (r->decibels, 1) + " dB", row.removeFromRight (62), juce::Justification::centredRight);
-
-        const auto bar = row.withSizeKeepingCentre (row.getWidth(), 6).toFloat();
-        g.setColour (Look::track);
-        g.fillRoundedRectangle (bar, 3.0f);
-        g.setColour (Look::accent);
-        g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * std::min (1.0f, r->decibels / reductionRange)), 3.0f);
-    }
+    paintReadings (g);
 }
 
 void EndstageEditor::resized()
 {
-    constexpr int gap = 8;
-    auto area = getLocalBounds().reduced (20, 16);
+    // Header
+    genre.setBounds (150, 17, 164, 36);
+    target.setBounds (322, 17, 202, 36);
+    const auto custom = assistant.currentTarget() == endstage::customTarget;
+    customLufs.setBounds (532, 17, 108, 36);
+    analyse.setBounds (custom ? 648 : 532, 17, 96, 36);
+    undo.setBounds (756, 17, 76, 36);
+    presets.setBounds (840, 17, 92, 36);
+    messageBounds = { 28, 62, 650, 26 };
+    match.setBounds (690, 62, 140, 26);
+    bypass.setBounds (842, 62, 90, 26);
 
-    auto header = area.removeFromTop (34).reduced (0, 2);
-    header.removeFromLeft (118);
-    genre.setBounds (header.removeFromLeft (150));
-    header.removeFromLeft (gap);
-    target.setBounds (header.removeFromLeft (180));
-    header.removeFromLeft (gap);
-    if (assistant.currentTarget() == endstage::customTarget)
-    {
-        customLufs.setBounds (header.removeFromLeft (92));
-        header.removeFromLeft (gap);
-    }
-    analyse.setBounds (header.removeFromLeft (92));
-    presets.setBounds (header.removeFromRight (80));
-    header.removeFromRight (gap);
-    undo.setBounds (header.removeFromRight (62));
-
-    area.removeFromTop (4);
-    auto second = area.removeFromTop (28);
-    bypass.setBounds (second.removeFromRight (82));
-    match.setBounds (second.removeFromRight (124));
-    messageBounds = second;
-    area.removeFromTop (8);
+    // Readings
+    readings[0].bounds = sunBounds;
+    for (int i = 1; i < 4; ++i)
+        readings[static_cast<size_t> (i)].bounds = { 28 + 112 * (i - 1), 104, 104, 44 };
+    glueReduction.bounds = { 392, 104, 112, 44 };
+    limiting.bounds = { 512, 104, 120, 44 };
+    resetMeters.setBounds (664, 160, 56, 24);
 
     // Ten equal columns: Input, four EQ bands, Glue, Warmth, Width, and two for Loudness.
-    auto row = area.removeFromTop (232);
-    const auto column = (row.getWidth() - 5 * gap) / 10;
-
-    const auto panel = [&] (Section& s, int columns, bool last = false)
+    const auto centreOf = [] (int column) { return 28 + (2 * column + 1) * (960 - 56) / 20; };
+    const auto placeBig = [] (Knob& k, int x)
     {
-        s.bounds = last ? row : row.removeFromLeft (columns * column);
-        if (! last)
-            row.removeFromLeft (gap);
-        s.power.setBounds (s.bounds.getRight() - 27, s.bounds.getY() + 9, 24, 24);
-        return s.bounds.withTrimmedTop (38).withTrimmedBottom (10).reduced (4, 0);
+        k.label.setBounds (x - 45, 384, 90, 24);
+        k.slider.setBounds (x - 45, 411, 90, 88);
     };
-    const auto placeBig = [] (Knob& k, juce::Rectangle<int> cell)
+    const auto placeSmall = [] (Knob& k, int x)
     {
-        k.label.setBounds (cell.removeFromTop (20));
-        k.slider.setBounds (cell.removeFromTop (104));
-    };
-    const auto placeSmall = [] (juce::Label* label, juce::Component& control, juce::Rectangle<int> cell)
-    {
-        auto bottom = cell.removeFromBottom (44);
-        if (label != nullptr)
-            label->setBounds (bottom.removeFromTop (18));
-        control.setBounds (bottom.removeFromBottom (24).reduced (4, 0));
+        k.label.setBounds (x - 45, 508, 90, 18);
+        k.slider.setBounds (x - 32, 526, 64, 27);
     };
 
-    placeBig (input, panel (inputSection, 1));
+    int column = 0;
+    for (auto* k : { &input, &tone, &low, &mid, &high, &glue, &warmth, &width })
+        placeBig (*k, centreOf (column++));
+    placeBig (loudness, (centreOf (8) + centreOf (9)) / 2);
 
-    auto eq = panel (eqSection, 4);
-    const auto band = eq.getWidth() / 4;
-    const auto toneCell = eq.removeFromLeft (band), lowCell = eq.removeFromLeft (band), midCell = eq.removeFromLeft (band);
-    placeBig (tone, toneCell);
-    placeBig (low, lowCell);
-    placeBig (mid, midCell);
-    placeBig (high, eq);
-    placeSmall (&lowCut.label, lowCut.slider, lowCell);
-    placeSmall (&midFreq.label, midFreq.slider, midCell);
+    placeSmall (lowCut, centreOf (2));
+    placeSmall (midFreq, centreOf (3));
+    placeSmall (glueMix, centreOf (5));
+    warmthType.setBounds (centreOf (6) - 40, 517, 80, 30);
+    placeSmall (monoBass, centreOf (7));
+    placeSmall (softClip, centreOf (8));
+    placeSmall (ceiling, centreOf (9));
 
-    const auto glueCell = panel (glueSection, 1), warmthCell = panel (warmthSection, 1), widthCell = panel (widthSection, 1);
-    placeBig (glue, glueCell);
-    placeSmall (&glueMix.label, glueMix.slider, glueCell);
-    placeBig (warmth, warmthCell);
-    placeSmall (nullptr, warmthType, warmthCell);
-    placeBig (width, widthCell);
-    placeSmall (&monoBass.label, monoBass.slider, widthCell);
-
-    auto loud = panel (loudnessSection, 2, true);
-    placeBig (loudness, loud);
-    placeSmall (&softClip.label, softClip.slider, loud.removeFromLeft (loud.getWidth() / 2));
-    placeSmall (&ceiling.label, ceiling.slider, loud);
-
-    area.removeFromTop (gap);
-    meterBounds = area.removeFromRight (290);
-    area.removeFromRight (gap);
-    spectrumBounds = area;
-
-    auto meters = meterBounds.reduced (16, 12);
-    resetMeters.setBounds (meters.getRight() - 60, meters.getY(), 60, 24);
-    readings[0].bounds = meters.removeFromTop (72).withTrimmedRight (66);
-    meters.removeFromTop (4);
-    for (size_t i = 1; i < readings.size(); ++i)
-        readings[i].bounds = meters.removeFromTop (22);
-    limiting.bounds = meters.removeFromBottom (22);
-    glueReduction.bounds = meters.removeFromBottom (22);
+    eqSection.power.setBounds ((centreOf (2) + centreOf (3)) / 2 - 29, 566, 60, 24);
+    glueSection.power.setBounds (centreOf (5) - 14, 566, 28, 24);
+    warmthSection.power.setBounds (centreOf (6) - 14, 566, 28, 24);
+    widthSection.power.setBounds (centreOf (7) - 14, 566, 28, 24);
 }
