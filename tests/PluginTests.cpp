@@ -286,9 +286,9 @@ int main (int argc, char** argv)
             editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f), stream);
     }
 
-    // What the open window costs: the spectrum (15 times a second) is by far its biggest job.
+    // What the open window costs: the landscape (15 times a second) is by far its biggest job.
     {
-        const auto area = editor->getLocalBounds().withTrimmedTop (330).withTrimmedRight (310);
+        const auto area = editor->getLocalBounds().withTrimmedTop (158).withHeight (202);
         const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
         juce::Image canvas (juce::Image::ARGB, 2 * area.getWidth(), 2 * area.getHeight(), true);
         double working = 0.0, drawing = 0.0;

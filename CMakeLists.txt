@@ -50,6 +50,12 @@ target_sources(Endstage PRIVATE
     plugin/PluginProcessor.cpp
     plugin/PluginEditor.cpp)
 
+juce_add_binary_data(endstage_fonts SOURCES
+    plugin/fonts/InstrumentSans-Regular.ttf
+    plugin/fonts/InstrumentSans-Medium.ttf
+    plugin/fonts/InstrumentSans-SemiBold.ttf)
+set_target_properties(endstage_fonts PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 target_compile_definitions(Endstage PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
@@ -58,6 +64,7 @@ target_compile_definitions(Endstage PUBLIC
 target_link_libraries(Endstage
     PRIVATE
         endstage_dsp
+        endstage_fonts
         juce::juce_audio_utils
     PUBLIC
         juce::juce_recommended_config_flags
@@ -80,7 +87,7 @@ foreach(tool Benchmark Render)
 endforeach()
 
 add_executable(endstage_plugin_tests tests/PluginTests.cpp)
-target_link_libraries(endstage_plugin_tests PRIVATE Endstage endstage_dsp juce::juce_audio_utils)
+target_link_libraries(endstage_plugin_tests PRIVATE Endstage endstage_dsp endstage_fonts juce::juce_audio_utils)
 foreach(group assistant basics)
     add_test(NAME plugin_${group} COMMAND endstage_plugin_tests ${group})
 endforeach()

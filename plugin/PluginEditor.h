@@ -19,7 +19,9 @@ public:
 
 private:
     enum class Size { big, small };
-    static constexpr size_t numPoints = 96; // across the spectrum
+    static constexpr size_t numPoints = 96;         // across the spectrum
+    static constexpr size_t framesPerRidge = 30;    // each ridge further away shows the sound two seconds earlier
+    using Levels = std::array<double, numPoints>;   // dB around their own average
 
     struct Knob
     {
@@ -30,14 +32,40 @@ private:
         juce::AudioProcessorValueTreeState::SliderAttachment attachment;
     };
 
-    /** A titled panel, with an on/off switch if the section has one. */
+    /** A point on the front ridge that can be dragged: up and down for gain and, for Mid, sideways for frequency. */
+    class Handle final : public juce::Component,
+                         public juce::SettableTooltipClient
+    {
+    public:
+        Handle (juce::AudioProcessorValueTreeState&, const char* gainID, const char* frequencyID, double fixedFrequency, const char* tip);
+
+        double frequency() const { return hertz; }
+        std::function<void()> onMove;
+
+        void paint (juce::Graphics&) override;
+        void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+        void mouseExit (const juce::MouseEvent&) override { repaint(); }
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override;
+
+    private:
+        juce::RangedAudioParameter& gain;
+        juce::RangedAudioParameter* pitch;
+        juce::ParameterAttachment gainAttachment;
+        std::unique_ptr<juce::ParameterAttachment> pitchAttachment;
+        double hertz;
+        float decibels = 0.0f, startDecibels = 0.0f;
+        double startHertz = 0.0;
+    };
+
+    /** Controls that share an on/off switch. */
     struct Section
     {
-        juce::String title;
         juce::ToggleButton power {};
         std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerAttachment {};
         std::vector<juce::Component*> contents {};
-        juce::Rectangle<int> bounds {};
     };
 
     struct Reading
@@ -48,7 +76,7 @@ private:
         juce::Rectangle<int> bounds {};
     };
 
-    /** A bar showing how much a section is turning the music down. */
+    /** How much a section is turning the music down. */
     struct Reduction
     {
         const char* name;
@@ -56,15 +84,18 @@ private:
         juce::Rectangle<int> bounds {};
     };
 
-    void setUpSection (Section&, const char* title, const char* powerID, std::initializer_list<juce::Component*>);
+    void setUpSection (Section&, const char* name, const char* powerID, std::initializer_list<juce::Component*>);
     void show (Reduction&, float decibels);
     void showChoices();
     void showPresets();
     void updateSpectrum();
-    void paintSpectrum (juce::Graphics&);
-    juce::Path spectrumPath (const std::array<double, numPoints>&) const;
-    void renderBackdrop (float scale);
-    float spectrumX (double frequency) const;
+    void updateSun();
+    void placeHandles();
+    const Levels& levelsAgo (size_t frames) const { return history[(newest + history.size() - frames) % history.size()]; }
+    juce::Path ridge (const Levels&, float top) const;
+    void renderSky (float scale);
+    void paintLandscape (juce::Graphics&);
+    void paintReadings (juce::Graphics&);
 
     EndstageProcessor& endstageProcessor;
     Assistant& assistant;
@@ -81,22 +112,27 @@ private:
 
     Knob input, tone, low, mid, high, glue, warmth, width, loudness;
     Knob lowCut, midFreq, glueMix, monoBass, softClip, ceiling;
+    Handle lowHandle, midHandle, highHandle;
     juce::ComboBox warmthType;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> warmthTypeAttachment;
     Section inputSection, eqSection, glueSection, warmthSection, widthSection, loudnessSection;
 
     std::array<Reading, 4> readings;
-    Reduction glueReduction { "Glue" }, limiting { "Limiter" };
-    juce::Rectangle<int> spectrumBounds, meterBounds;
+    Reduction glueReduction { "Glue reduction" }, limiting { "Limiter reduction" };
 
     std::unique_ptr<endstage::Spectrum> spectrum;
     double spectrumRate = 0.0;
     std::vector<float> latestLeft, latestRight;
     std::vector<double> power, runningTotal;
     std::array<double, numPoints> pointPower {};
-    juce::Image backdrop;
-    float backdropScale = 0.0f;
-    size_t backdropTemplate = 0;
+    std::array<Levels, 4 * framesPerRidge + 1> history; // what the ridges draw
+    size_t newest = 0, quietFrames = 0;
+    double presence = 0.0;          // 0 in silence, when the ridges lie flat, to 1
+    float sunOffset = 22.0f;        // below the target line, in pixels
+    float sunInFront = 0.0f;        // 1 while a ridge would cover the loudness reading
+    juce::Path aimDots;
+    juce::Image sky;
+    float skyScale = 0.0f;
     size_t lastSeen = 0;
     int frame = 0;
     std::unique_ptr<juce::FileChooser> chooser;
